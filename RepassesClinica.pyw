@@ -1,10 +1,18 @@
 """Aplicativo local para preparar e arquivar repasses de honorários."""
 from contextlib import closing
 from datetime import date, datetime
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 import os
 import re
 import sqlite3
+import sys
+from threading import Thread
+from queue import Empty, Queue
+from urllib.request import urlopen
+from zipfile import BadZipFile
+import zlib
 from tempfile import TemporaryDirectory
 import textwrap
 import tkinter as tk
@@ -14,6 +22,14 @@ from uuid import uuid4
 ASSINADOR = 'https://assinador.iti.br/'
 VALIDAR = 'https://validar.iti.gov.br/'
 MAX_DOCUMENTO = 20 * 1024 * 1024
+FONTE_LEITOR = (
+    'https://files.pythonhosted.org/packages/3f/4b/'
+    '77e8ad4ac42c9d93600f40541a50e9feb3a61d2bbee2d76f659346072051/'
+    'pypdf-6.21.4-py3-none-any.whl'
+)
+SHA_LEITOR = '33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c'
+PALETA = {'fundo': '#EDF2FB', 'branco': '#FFFFFF', 'marinho': '#071845',
+          'azul': '#163CBB', 'texto': '#13244A', 'suave': '#49597C', 'borda': '#C8D5EE'}
 PASTA_DADOS = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local' / 'share') / 'RepassesClinica'
 DOCUMENTOS = {
     'demonstrativo': ('Demonstrativo do repasse', 'demonstrativo.pdf'),
@@ -88,46 +104,166 @@ def ler_documento(caminho, permite_imagem=False):
     return conteudo, tipo_documento(conteudo, permite_imagem)
 
 
-def gerar_recibo(dados, codigo):
-    def hex_pdf(texto):
+def instalar_leitor_pdf(pasta):
+    """Instala a biblioteca de leitura verificada no perfil local."""
+    pasta.mkdir(parents=True, exist_ok=True)
+    destino = pasta / FONTE_LEITOR.rsplit('/', 1)[-1]
+    if destino.is_file() and sha256(destino.read_bytes()).hexdigest() == SHA_LEITOR:
+        return destino
+    with urlopen(FONTE_LEITOR, timeout=15) as resposta:
+        conteúdo = resposta.read(600_001)
+    if sha256(conteúdo).hexdigest() != SHA_LEITOR:
+        raise ValueError('A verificação de integridade do leitor de PDF falhou.')
+    with TemporaryDirectory(dir=pasta) as staging:
+        preparado = Path(staging) / destino.name
+        preparado.write_bytes(conteúdo)
+        preparado.replace(destino)
+    return destino
+
+
+def ler_demonstrativo(conteúdo, leitor):
+    """Reconhece páginas individuais completas e separa o resumo geral."""
+    documento = leitor.PdfReader(BytesIO(conteúdo))
+    if documento.is_encrypted or not 1 <= len(documento.pages) <= 120:
+        raise ValueError('Escolha um PDF sem senha, com até 120 páginas.')
+
+    padrões = (
+        re.compile(r'^USUÁRIO\s*:\s*(\S[^\r\n]*)$', re.I | re.M),
+        re.compile(r'^PERÍODO\s*-\s*(\d{2}/\d{2}/\d{4})\s+ATÉ\s+(\d{2}/\d{2}/\d{4})$', re.I | re.M),
+        re.compile(
+            r'^TOTAL DO REPASSE\s*\(\+\)\s*CLÍNICA RECEBE\s*\(-\)\s*CLÍNICA PAGA\s*'
+            r'([+-]?\s*(?:R\$\s*)?[0-9][0-9.]*,[0-9]{2})$', re.I | re.M),
+    )
+    páginas, nomes, resumos = [], set(), 0
+    for número, página in enumerate(documento.pages, 1):
+        # Normaliza os espaços por linha e mantém as fronteiras dos campos.
+        texto = '\n'.join(' '.join(linha.split()) for linha in página.extract_text().splitlines())
+        médico, períodos, total = (padrão.findall(texto) for padrão in padrões)
+        if not médico and not total and re.search(r'^RESUMO DO RELATÓRIO$', texto, re.I | re.M):
+            resumos += 1
+            continue
+        if any(len(resultado) != 1 for resultado in (médico, períodos, total)):
+            raise ValueError(
+                f'A página {número} não tem um demonstrativo individual completo. '
+                'Use o cadastro manual e anexe somente o PDF individual do médico.')
+        nome = médico[0]
+        if nome.casefold() in nomes:
+            raise ValueError('O relatório tem um nome repetido. Revise os PDFs individuais antes de enviar.')
+        nomes.add(nome.casefold())
+        início, fim = períodos[0]
+        if datetime.strptime(início, '%d/%m/%Y') > datetime.strptime(fim, '%d/%m/%Y'):
+            raise ValueError(f'O período da página {número} é inválido.')
+        páginas.append((nome, f'{início} a {fim}', total[0], número))
+    if not páginas:
+        raise ValueError('O PDF não tem demonstrativos individuais identificáveis.')
+    return documento, páginas, resumos
+
+
+def extrair_página(documento, número, leitor):
+    escritor = leitor.PdfWriter()
+    escritor.add_page(documento.pages[número - 1], excluded_keys=(
+        '/Annots', '/AA', '/Metadata', '/PieceInfo', '/PresSteps', '/B', '/Thumb',
+        '/AF', '/StructParents', '/Trans', '/Dur',
+    ))
+    conteúdo = BytesIO()
+    escritor.write(conteúdo)
+    return conteúdo.getvalue()
+
+
+def logo_rgb(imagem):
+    # Tk converte o PNG original em RGB para incorporar no PDF.
+    dados = imagem.tk.call(str(imagem), 'data', '-format', 'ppm')
+    cabeçalho = re.match(rb'P6\s+(\d+)\s+(\d+)\s+255\r?\n', dados)
+    if not cabeçalho:
+        raise ValueError('Não foi possível ler as cores do logo.')
+    largura, altura = cabeçalho.groups()
+    pixels = dados[cabeçalho.end():]
+    largura, altura = int(largura), int(altura)
+    if len(pixels) != largura * altura * 3:
+        raise ValueError('Não foi possível ler as cores do logo.')
+    return largura, altura, pixels
+
+
+def gerar_recibo(dados, codigo, logo=None):
+    def texto(valor, x, y, fonte='M', tamanho=11, cor='0.08 0.14 0.29'):
         try:
-            return texto.encode('cp1252').hex()
+            hex_pdf = valor.encode('cp1252').hex()
         except UnicodeEncodeError as exc:
             raise ValueError('Há um caractere incompatível com o PDF. Confira os dados do recibo.') from exc
+        comandos.append(f'BT {cor} rg /{fonte} {tamanho} Tf 1 0 0 1 {x} {y} Tm <{hex_pdf}> Tj ET')
 
-    parágrafos = [
-        f'Repasse {codigo}',
-        '',
-        f"Valor recebido: {brl(dados['centavos'])}",
-        f"Data do pagamento: {data_br(dados['data'])}",
-        f"Período do repasse: {dados['periodo']}",
-    ]
+    def bloco(valor, x, y, largura, **estilo):
+        tamanho = estilo.get('tamanho', 11)
+
+        def largura_aproximada(linha):
+            return tamanho * sum(
+                0.99 if letra in 'MWm@—%' else 0.34 if letra in ' .,:;!ilI-1' else
+                0.76 if letra.isupper() else 0.60 for letra in linha
+            )
+
+        linhas = []
+        for parágrafo in textwrap.wrap(valor, max(1, int(largura / (tamanho * 0.54)))):
+            while largura_aproximada(parágrafo) > largura:
+                limite = len(parágrafo) - 1
+                while largura_aproximada(parágrafo[:limite]) > largura:
+                    limite -= 1
+                quebra = parágrafo.rfind(' ', 0, limite + 1)
+                corte = quebra if quebra > 0 else limite
+                linhas.append(parágrafo[:corte])
+                parágrafo = parágrafo[corte:].lstrip()
+            linhas.append(parágrafo)
+        for índice, linha in enumerate(linhas):
+            texto(linha, x, y - índice * 16, **estilo)
+        return y - len(linhas) * 16
+
+    comandos = ['0.05 0.12 0.32 rg 0 833 595 9 re f',
+                '0.92 0.95 1 rg 42 534 511 106 re f',
+                '0.79 0.84 0.94 RG 42 237 m 553 237 l S']
+    azul, cinza = '0.08 0.24 0.67', '0.25 0.32 0.47'
+    bloco(dados['clinica'], 42, 784, 365, fonte='H', tamanho=13, cor=azul)
+    texto(f"CNPJ {dados['cnpj']}", 42, 729, tamanho=9, cor=cinza)
+    texto('Recibo de quitação de repasse', 42, 692, fonte='H', tamanho=23)
+    texto(f'REPASSE {codigo}', 42, 666, tamanho=9, cor=azul)
+    texto('VALOR RECEBIDO · PIX', 57, 619, fonte='H', tamanho=9, cor=cinza)
+    texto(brl(dados['centavos']), 57, 584, fonte='H', tamanho=24, cor=azul)
+    bloco(f"Período: {dados['periodo']}", 57, 562, 475, tamanho=9, cor=cinza)
+    texto('Declaração de recebimento', 42, 513, fonte='H', tamanho=14)
+    declaração = (
+        f"Eu, {dados['medico']}, CPF {dados['cpf']}, declaro que recebi de {dados['clinica']}, "
+        f"CNPJ {dados['cnpj']}, o valor de {brl(dados['centavos'])}, pago por Pix em "
+        f"{data_br(dados['data'])}, em {dados['cidade']}, referente ao repasse de honorários do "
+        f"período de {dados['periodo']}. Dou quitação ao valor deste repasse."
+    )
+    y = bloco(declaração, 42, 487, 512, tamanho=11)
     if dados['referencia_pix']:
-        parágrafos.append(f"Identificador do Pix: {dados['referencia_pix']}")
-    parágrafos.extend([
-        '',
-        f"Eu, {dados['medico']}, CPF {dados['cpf']}, declaro que recebi de "
-        f"{dados['clinica']}, CNPJ {dados['cnpj']}, o valor de {brl(dados['centavos'])}, "
-        f"pago por Pix em {data_br(dados['data'])}, em {dados['cidade']}, referente ao repasse "
-        f"de honorários do período de {dados['periodo']}. Dou quitação ao valor deste repasse.",
-        '',
-        'Assinatura eletrônica do recebedor',
-    ])
-    linhas = [linha for parágrafo in parágrafos for linha in textwrap.wrap(parágrafo, 72) or ['']]
-    comandos = ['BT /H 20 Tf 1 0 0 1 50 780 Tm <' +
-                hex_pdf('Recibo de quitação de repasse') + '> Tj ET', 'BT /M 11 Tf']
-    for índice, linha in enumerate(linhas):
-        comandos.append(f'1 0 0 1 50 {737 - índice * 16} Tm <{hex_pdf(linha)}> Tj')
-    comandos.append('ET\n')
-    fluxo = '\n'.join(comandos)
+        bloco(f"Identificador do Pix: {dados['referencia_pix']}", 42, y - 10, 512, tamanho=9, cor=cinza)
+    texto('Assinatura eletrônica do recebedor', 42, 215, fonte='H', tamanho=11)
+    texto('Documento emitido para confirmação do repasse de honorários.', 42, 45, tamanho=9, cor=cinza)
+
+    recursos = ''
+    objetos_extra = []
+    if logo:
+        largura, altura, pixels = logo
+        escala = min(130 / largura, 110 / altura)
+        w, h = largura * escala, altura * escala
+        comandos.append(f'q {w:.2f} 0 0 {h:.2f} {553-w:.2f} {806-h:.2f} cm /Logo Do Q')
+        dados_imagem = zlib.compress(pixels).hex() + '>\n'
+        recursos = ' /XObject << /Logo 7 0 R >>'
+        objetos_extra.append(
+            f'<< /Type /XObject /Subtype /Image /Width {largura} /Height {altura}'
+            f' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/ASCIIHexDecode /FlateDecode]'
+            f' /Length {len(dados_imagem)} >>\nstream\n{dados_imagem}endstream'
+        )
+    fluxo = '\n'.join(comandos) + '\n'
     objetos = [
         '<< /Type /Catalog /Pages 2 0 R >>',
         '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
         '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] '
-        '/Resources << /Font << /H 4 0 R /M 5 0 R >> >> /Contents 6 0 R >>',
+        f'/Resources << /Font << /H 4 0 R /M 5 0 R >>{recursos} >> /Contents 6 0 R >>',
         '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
-        '<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>',
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
         f'<< /Length {len(fluxo)} >>\nstream\n{fluxo}endstream',
+        *objetos_extra,
     ]
     pdf = '%PDF-1.4\n'
     posições = []
@@ -135,9 +271,10 @@ def gerar_recibo(dados, codigo):
         posições.append(len(pdf))
         pdf += f'{número} 0 obj\n{objeto}\nendobj\n'
     início = len(pdf)
-    pdf += 'xref\n0 7\n0000000000 65535 f \n'
+    total = len(objetos) + 1
+    pdf += f'xref\n0 {total}\n0000000000 65535 f \n'
     pdf += ''.join(f'{posição:010} 00000 n \n' for posição in posições)
-    pdf += f'trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{início}\n%%EOF\n'
+    pdf += f'trailer\n<< /Size {total} /Root 1 0 R >>\nstartxref\n{início}\n%%EOF\n'
     return pdf.encode('ascii')
 
 
@@ -170,6 +307,9 @@ class Repositorio:
                 centavos INTEGER NOT NULL, data TEXT NOT NULL, cidade TEXT NOT NULL,
                 referencia_pix TEXT NOT NULL, criado TEXT NOT NULL, enviado TEXT
             );
+            CREATE TABLE IF NOT EXISTS perfil (
+                chave TEXT PRIMARY KEY, valor BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS documento (
                 repasse TEXT REFERENCES repasse(id), tipo TEXT NOT NULL,
                 nome TEXT NOT NULL, conteudo BLOB NOT NULL,
@@ -177,11 +317,26 @@ class Repositorio:
             );
         ''')
 
-    def cadastrar(self, dados, demonstrativo, comprovante):
+    def perfil(self):
+        return dict(self.db.execute('SELECT chave, valor FROM perfil'))
+
+    def salvar_perfil(self, valores):
+        with self.db:
+            self.db.executemany(
+                'INSERT INTO perfil(chave, valor) VALUES (?, ?) '
+                'ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor', valores.items()
+            )
+
+    def cadastrar(self, dados, demonstrativo, comprovante, logo=None):
         dados = validar(dados)
         codigo = uuid4().hex[:12].upper()
-        demonstrativo, _ = ler_documento(demonstrativo)
-        recibo = gerar_recibo(dados, codigo)
+        if isinstance(demonstrativo, bytes):
+            if len(demonstrativo) > MAX_DOCUMENTO:
+                raise ValueError('A página do demonstrativo excede o limite de 20 MB.')
+            tipo_documento(demonstrativo)
+        else:
+            demonstrativo, _ = ler_documento(demonstrativo)
+        recibo = gerar_recibo(dados, codigo, logo)
         pix = ler_documento(comprovante, True) if comprovante else None
         dados.update(id=codigo, criado=datetime.now().isoformat(timespec='seconds'))
         colunas = ', '.join(dados)
@@ -270,23 +425,48 @@ class Aplicativo:
         self.repo = repositorio
         versão_local = os.environ.get('REPASSES_VERSAO_LOCAL', '')
         raiz.title(' '.join(filter(None, ('Repasses da clínica', versão_local))))
-        raiz.geometry('1050x710')
-        raiz.minsize(800, 620)
+        raiz.geometry('1050x740')
+        raiz.minsize(850, 640)
         raiz.option_add('*Font', 'TkDefaultFont')
         estilo = ttk.Style(raiz)
-        if 'vista' in estilo.theme_names():
-            estilo.theme_use('vista')
-        estilo.configure('Treeview', rowheight=29)
-        estilo.configure('Title.TLabel', font=('TkDefaultFont', 19, 'bold'))
+        estilo.theme_use('clam')
+        estilo.configure('TFrame', background=PALETA['fundo'])
+        estilo.configure('TLabel', background=PALETA['fundo'], foreground=PALETA['texto'])
+        estilo.configure('TLabelframe', background=PALETA['fundo'], bordercolor=PALETA['borda'])
+        estilo.configure('TLabelframe.Label', background=PALETA['fundo'], foreground=PALETA['marinho'])
+        estilo.configure('Treeview', rowheight=30, fieldbackground=PALETA['branco'],
+                         foreground=PALETA['texto'], bordercolor=PALETA['borda'])
+        estilo.configure('Treeview.Heading', background='#DCE7FB', foreground=PALETA['marinho'])
+        estilo.map('Treeview', background=[('selected', PALETA['azul'])],
+                   foreground=[('selected', PALETA['branco'])])
+        estilo.configure('TButton', background=PALETA['branco'], foreground=PALETA['texto'],
+                         bordercolor=PALETA['borda'], padding=(10, 6))
+        estilo.map('TButton', background=[('active', '#DCE7FB')])
+        estilo.configure('Primary.TButton', background=PALETA['azul'], foreground=PALETA['branco'],
+                         bordercolor=PALETA['azul'], padding=(10, 6))
+        estilo.map('Primary.TButton', background=[('active', '#0D2E9B')],
+                   foreground=[('disabled', '#DEEAFF')])
         estilo.configure('Section.TLabel', font=('TkDefaultFont', 12, 'bold'))
 
-        base = ttk.Frame(raiz, padding=20)
+        cabeçalho = tk.Frame(raiz, background=PALETA['marinho'], padx=24, pady=16)
+        cabeçalho.pack(fill='x')
+        marca = tk.Frame(cabeçalho, background=PALETA['marinho'])
+        marca.pack(side='left')
+        self.marca = tk.Label(marca, background=PALETA['branco'], borderwidth=0)
+        self.título = tk.Label(marca, text='Repasses da clínica', background=PALETA['marinho'],
+                               foreground=PALETA['branco'], font=('TkDefaultFont', 19, 'bold'))
+        self.título.pack(anchor='w', side='left')
+        ttk.Button(cabeçalho, text='Identidade da clínica', command=self.editar_perfil).pack(side='right')
+
+        base = ttk.Frame(raiz, padding=(20, 15))
         base.pack(fill='both', expand=True)
         topo = ttk.Frame(base)
-        topo.pack(fill='x', pady=(0, 16))
-        ttk.Label(topo, text='Repasses da clínica', style='Title.TLabel').pack(side='left')
+        topo.pack(fill='x', pady=(0, 13))
+        self.importar = ttk.Button(topo, text='Importar PDF de repasses', command=self.importar_pdf,
+                                   style='Primary.TButton')
+        self.importar.pack(side='left')
+        ttk.Button(topo, text='Novo repasse manual', command=self.novo).pack(side='left', padx=8)
         ttk.Button(topo, text='Fazer backup', command=self.backup).pack(side='right')
-        ttk.Button(topo, text='Novo repasse', command=self.novo).pack(side='right', padx=8)
 
         ttk.Label(base, text='Histórico de repasses', style='Section.TLabel').pack(anchor='w', pady=(0, 6))
         lista = ttk.Frame(base)
@@ -333,6 +513,162 @@ class Aplicativo:
         self.aviso = ttk.Label(base, text='Os registros são armazenados neste computador.')
         self.aviso.pack(anchor='w', pady=(10, 0))
         self.recarregar()
+        self.aplicar_perfil()
+
+    def aplicar_perfil(self):
+        self.perfil = self.repo.perfil()
+        self.imagem_logo = None
+        self.logo_recibo = None
+        self.marca.pack_forget()
+        if self.perfil.get('logo'):
+            imagem = tk.PhotoImage(master=self.raiz, data=self.perfil['logo'], format='png')
+            tamanho = max(imagem.width(), imagem.height())
+            self.imagem_logo = imagem.subsample(max(1, (tamanho + 59) // 60))
+            self.logo_recibo = logo_rgb(imagem.subsample(max(1, (tamanho + 460) // 461)))
+            self.marca.configure(image=self.imagem_logo)
+            self.marca.pack(side='left', before=self.título, padx=(0, 12))
+        nome = self.perfil.get('clinica')
+        self.título.configure(text='Repasses da clínica' if not nome else nome)
+
+    def editar_perfil(self):
+        janela = self.janela('Identidade da clínica')
+        quadro = ttk.Frame(janela, padding=18)
+        quadro.pack(fill='both', expand=True)
+        dados = {}
+        for linha, (chave, título) in enumerate((CAMPOS[0], CAMPOS[1], CAMPOS[-1])):
+            ttk.Label(quadro, text=título).grid(row=2*linha, column=0, sticky='w')
+            variável = tk.StringVar(janela, value=self.perfil.get(chave, ''))
+            dados[chave] = variável
+            ttk.Entry(quadro, textvariable=variável, width=44).grid(
+                row=2*linha+1, column=0, sticky='ew', pady=(3, 9))
+        logo = self.perfil.get('logo', b'')
+        estado = tk.StringVar(janela, value='Logo configurado' if logo else 'Nenhum logo configurado')
+
+        def escolher():
+            nonlocal logo
+            caminho = filedialog.askopenfilename(parent=janela, title='Escolher logo',
+                                                  filetypes=[('Imagem PNG', '*.png')])
+            if not caminho:
+                return
+            try:
+                with Path(caminho).open('rb') as arq:
+                    conteúdo = arq.read(2_000_001)
+                if len(conteúdo) > 2_000_000 or not conteúdo.startswith(b'\x89PNG\r\n\x1a\n'):
+                    raise ValueError('Selecione um PNG de até 2 MB.')
+                largura = int.from_bytes(conteúdo[16:20], 'big')
+                altura = int.from_bytes(conteúdo[20:24], 'big')
+                if not 1 <= largura <= 1500 or not 1 <= altura <= 1500:
+                    raise ValueError('Selecione um PNG de até 1.500 pixels de largura e altura.')
+                imagem = tk.PhotoImage(master=janela, data=conteúdo, format='png')
+                logo_rgb(imagem)
+                logo = conteúdo
+                estado.set(Path(caminho).name)
+            except (OSError, ValueError, tk.TclError) as erro:
+                messagebox.showerror('Logo indisponível', str(erro), parent=janela)
+
+        def salvar():
+            perfil = {chave: ' '.join(valor.get().split()) for chave, valor in dados.items()}
+            if not perfil['clinica'] or any(len(valor) > 120 for valor in perfil.values()):
+                messagebox.showerror('Confira os dados', 'Informe o nome da clínica e use até 120 caracteres por campo.',
+                                     parent=janela)
+                return
+            self.repo.salvar_perfil({**perfil, 'logo': logo})
+            self.aplicar_perfil()
+            janela.destroy()
+            self.aviso.configure(text='Identidade salva. Os próximos recibos usarão os dados da clínica.')
+
+        ttk.Label(quadro, textvariable=estado).grid(row=6, column=0, sticky='w')
+        ttk.Button(quadro, text='Escolher logo PNG', command=escolher).grid(
+            row=7, column=0, sticky='w', pady=(5, 10))
+        ttk.Button(quadro, text='Salvar identidade', command=salvar, style='Primary.TButton').grid(
+            row=8, column=0, sticky='e')
+
+    def importar_pdf(self):
+        caminho = filedialog.askopenfilename(parent=self.raiz, title='Selecione o PDF de repasses',
+                                               filetypes=[('PDF', '*.pdf')])
+        if not caminho:
+            return
+        self.importar.configure(state='disabled')
+        self.aviso.configure(text='Lendo o relatório. Na primeira importação, o leitor pode levar alguns segundos.')
+        resultado = Queue()
+
+        def ler():
+            try:
+                conteúdo, _ = ler_documento(caminho)
+                try:
+                    import pypdf
+                except ModuleNotFoundError:
+                    dependência = instalar_leitor_pdf(PASTA_DADOS / 'componentes')
+                    sys.path.append(str(dependência))
+                    import pypdf
+                documento, páginas, resumos = ler_demonstrativo(conteúdo, pypdf)
+                resultado.put((pypdf, documento, páginas, resumos))
+            except Exception as erro:
+                resultado.put(erro)
+
+        def concluir():
+            try:
+                dados = resultado.get_nowait()
+            except Empty:
+                self.raiz.after(80, concluir)
+                return
+            self.importar.configure(state='normal')
+            if isinstance(dados, Exception):
+                self.aviso.configure(text='Importação indisponível. O cadastro manual continua disponível.')
+                detalhe = str(dados) if isinstance(dados, (OSError, ValueError, BadZipFile)) else ''
+                messagebox.showerror('Não foi possível ler o PDF',
+                                     detalhe or 'Confira se o PDF está completo e tente novamente.',
+                                     parent=self.raiz)
+                return
+            self.aviso.configure(text='Selecione o demonstrativo individual para registrar o Pix.')
+            self.selecionar_página(*dados)
+
+        Thread(target=ler, daemon=True).start()
+        self.raiz.after(80, concluir)
+
+    def selecionar_página(self, leitor, documento, páginas, resumos):
+        janela = self.janela('Demonstrativos do relatório')
+        quadro = ttk.Frame(janela, padding=17)
+        quadro.pack(fill='both', expand=True)
+        nota = f'{len(páginas)} demonstrativo(s) individual(is)'
+        if resumos:
+            nota += f' · {resumos} página(s) de resumo fora do envio'
+        ttk.Label(quadro, text=nota).pack(anchor='w', pady=(0, 8))
+        área = ttk.Frame(quadro)
+        área.pack(fill='both', expand=True)
+        tabela = ttk.Treeview(área, columns=('nome', 'periodo', 'total', 'página'),
+                              show='headings', height=min(12, len(páginas)), selectmode='browse')
+        for coluna, título, largura in (('nome', 'Nome no relatório', 235),
+                ('periodo', 'Período', 192), ('total', 'Total no relatório', 142),
+                ('página', 'Pág.', 55)):
+            tabela.heading(coluna, text=título)
+            tabela.column(coluna, width=largura, minwidth=50)
+        barra = ttk.Scrollbar(área, orient='vertical', command=tabela.yview)
+        tabela.configure(yscrollcommand=barra.set)
+        barra.pack(side='right', fill='y')
+        tabela.pack(side='left', fill='both', expand=True)
+        for índice, linha in enumerate(páginas):
+            tabela.insert('', 'end', iid=str(índice), values=linha)
+
+        def abrir():
+            seleção = tabela.selection()
+            if not seleção:
+                return
+            nome, período, total, página = páginas[int(seleção[0])]
+            try:
+                conteúdo = extrair_página(documento, página, leitor)
+            except Exception:
+                messagebox.showerror('Falha ao separar a página',
+                                     'Use o demonstrativo individual pelo cadastro manual.', parent=janela)
+                return
+            janela.grab_release()
+            if self.novo((nome, período, total, página, conteúdo), janela):
+                janela.grab_set()
+
+        ttk.Label(quadro, text='Confira o nome e confirme o pagamento antes de emitir o recibo.',
+                  wraplength=620).pack(anchor='w', pady=(9, 4))
+        ttk.Button(quadro, text='Registrar repasse desta página', command=abrir,
+                   style='Primary.TButton').pack(anchor='e')
 
     def selecionado(self):
         seleção = self.lista.selection()
@@ -377,8 +713,10 @@ class Aplicativo:
         janela.grab_set()
         return janela
 
-    def novo(self):
+    def novo(self, importado=None, anterior_janela=None):
         janela = self.janela('Novo repasse')
+        if anterior_janela:
+            janela.transient(anterior_janela)
         quadro = ttk.Frame(janela, padding=20)
         quadro.pack(fill='both', expand=True)
         quadro.columnconfigure((0, 1), weight=1)
@@ -388,9 +726,11 @@ class Aplicativo:
         for índice, (chave, título) in enumerate(CAMPOS):
             linha, coluna = divmod(índice, 2)
             ttk.Label(quadro, text=título).grid(row=2*linha, column=coluna, sticky='w', padx=5)
-            inicial = anterior['clinica'] if anteriores and chave == 'clinica' else ''
-            if anteriores and chave == 'cnpj':
-                inicial = anterior['cnpj']
+            inicial = self.perfil.get(chave, '')
+            if chave in ('clinica', 'cnpj', 'cidade') and not inicial and anteriores:
+                inicial = anterior[chave]
+            if importado and chave in ('medico', 'periodo'):
+                inicial = importado[0] if chave == 'medico' else importado[1]
             if chave == 'data':
                 inicial = date.today().strftime('%d/%m/%Y')
             variável = tk.StringVar(janela, value=inicial)
@@ -404,7 +744,7 @@ class Aplicativo:
         ttk.Entry(quadro, textvariable=entradas['referencia_pix']).grid(
             row=9, column=0, columnspan=2, sticky='ew', padx=5, pady=(2, 8))
 
-        anexos = {}
+        anexos = {'demonstrativo': importado[4]} if importado else {}
 
         def escolher(tipo, descrição):
             formatos = [('PDF', '*.pdf')] if tipo == 'demonstrativo' else [
@@ -420,18 +760,33 @@ class Aplicativo:
             textos[tipo] = tk.StringVar(janela, value=descrição)
             ttk.Label(quadro, textvariable=textos[tipo], wraplength=375).grid(
                 row=linha, column=0, sticky='w', padx=5, pady=5)
-            ttk.Button(quadro, text='Escolher arquivo',
-                       command=lambda chave=tipo, rótulo=descrição: escolher(chave, rótulo)).grid(
-                row=linha, column=1, sticky='e', padx=5, pady=5)
-        ttk.Label(quadro, text='Use o valor do demonstrativo e confirme que o Pix já foi feito.',
-                  wraplength=500).grid(row=12, columnspan=2, sticky='w', padx=5, pady=(8, 0))
+            if importado and tipo == 'demonstrativo':
+                textos[tipo].set(f'Demonstrativo individual: página {importado[3]}')
+            else:
+                ttk.Button(quadro, text='Escolher arquivo',
+                           command=lambda chave=tipo, rótulo=descrição: escolher(chave, rótulo)).grid(
+                    row=linha, column=1, sticky='e', padx=5, pady=5)
+        orientação = 'Informe o valor do Pix efetivamente pago.'
+        if importado:
+            orientação = f'Total no relatório: {importado[2]}. {orientação}'
+        ttk.Label(quadro, text=orientação, wraplength=500).grid(
+            row=12, columnspan=2, sticky='w', padx=5, pady=(8, 0))
 
         def salvar():
             try:
                 if 'demonstrativo' not in anexos:
                     raise ValueError('Escolha o PDF do demonstrativo exportado do sistema.')
                 dados = {chave: variável.get() for chave, variável in entradas.items()}
-                codigo = self.repo.cadastrar(dados, anexos['demonstrativo'], anexos.get('pix'))
+                if not importado and not messagebox.askyesno(
+                        'Conferir demonstrativo', 'O PDF anexado contém apenas o demonstrativo deste médico?',
+                        parent=janela):
+                    return
+                if importado and dados['medico'].strip() != importado[0] and not messagebox.askyesno(
+                        'Conferir destinatário',
+                        'O nome informado difere do relatório. Confirma que esta página pertence ao médico?',
+                        parent=janela):
+                    return
+                codigo = self.repo.cadastrar(dados, anexos['demonstrativo'], anexos.get('pix'), self.logo_recibo)
             except (OSError, ValueError, sqlite3.Error) as erro:
                 messagebox.showerror('Não foi possível registrar', str(erro), parent=janela)
                 return
@@ -439,8 +794,11 @@ class Aplicativo:
             self.recarregar(codigo)
             self.aviso.configure(text='Repasse registrado. Prepare o envio dos dois PDFs.')
 
-        ttk.Button(quadro, text='Registrar repasse', command=salvar).grid(
+        ttk.Button(quadro, text='Registrar repasse', command=salvar, style='Primary.TButton').grid(
             row=13, column=1, sticky='e', padx=5, pady=(12, 0))
+        if anterior_janela:
+            janela.wait_window()
+            return anterior_janela.winfo_exists()
 
     def preparar_envio(self):
         codigo = self.selecionado()

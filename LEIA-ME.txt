@@ -12,14 +12,24 @@ Primeira abertura
    mesma pasta.
 
 O aplicativo abre em uma janela própria e usa um banco de dados local.
-Não exige servidor, conta no aplicativo ou pacote adicional do Python.
+Não exige servidor ou conta no aplicativo. Na primeira importação, o
+leitor de PDF gratuito pode precisar ser baixado uma única vez.
+
+Identidade da clínica
+
+Em Identidade da clínica, informe o nome, CNPJ e local do pagamento.
+Selecione o logo em PNG. A identidade entra nos próximos recibos e fica
+guardada no banco local, junto com o histórico.
 
 Fluxo de trabalho
 
 1. Exporte o demonstrativo do período do sistema da clínica e confirme o Pix.
-2. Clique em Novo repasse. Anexe o demonstrativo em PDF, informe o valor pago
-   e preencha os dados do recibo. Você pode anexar o comprovante do Pix agora
-   ou mais tarde. O aplicativo gera um recibo próprio para aquele repasse.
+2. Clique em Importar PDF de repasses para reconhecer relatórios compatíveis.
+   O aplicativo sugere o nome, o período e exibe o total do demonstrativo,
+   separando apenas a página escolhida para envio. O resumo geral fica fora.
+   Confira o destinatário, informe o valor e a data do Pix já pago e registre.
+   Para outros layouts, use Novo repasse manual com o PDF individual.
+   Você pode anexar o comprovante do Pix agora ou mais tarde.
 3. Selecione o repasse e clique em Preparar envio. Salve os arquivos em uma
    pasta e copie o assunto e a mensagem. No e-mail da clínica, anexe apenas
    demonstrativo.pdf e recibo-para-assinar.pdf. A mensagem já traz o link do
@@ -31,8 +41,8 @@ Fluxo de trabalho
    do PDF com o repasse e use Validar no ITI para verificar a assinatura.
    O status Recibo arquivado indica que um arquivo foi anexado.
 
-Cada arquivo pode ter até 20 MB. O valor do repasse é digitado pela clínica
-com base no demonstrativo. O Pix continua sendo feito no banco da clínica,
+Cada arquivo pode ter até 20 MB. O valor quitado é confirmado pela clínica
+com base no Pix efetuado. O Pix continua sendo feito no banco da clínica,
 que pode cobrar tarifas conforme o plano. O e-mail é enviado pela clínica.
 
 Dados e backup
