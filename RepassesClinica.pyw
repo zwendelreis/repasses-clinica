@@ -372,6 +372,15 @@ def mensagem(repasse, método='Gov.br'):
     return assunto, corpo
 
 
+class RascunhoAlterado(ValueError):
+    def __init__(self):
+        super().__init__('O rascunho foi alterado em outra janela. Reabra para continuar a partir da cópia guardada.')
+
+
+def selo_rascunho(dados):
+    return sha256(dados.encode('utf-8')).hexdigest()
+
+
 class Repositorio:
     def __init__(self, caminho):
         caminho.parent.mkdir(parents=True, exist_ok=True)
@@ -432,13 +441,26 @@ class Repositorio:
     def rascunho(self):
         item = self.db.execute('SELECT dados, demonstrativo, comprovante FROM rascunho WHERE id=1').fetchone()
         if item is not None:
-            return json.loads(item['dados']), item['demonstrativo'], item['comprovante']
+            dados = json.loads(item['dados'])
+            dados['selo'] = selo_rascunho(item['dados'])
+            return dados, item['demonstrativo'], item['comprovante']
 
-    def salvar_rascunho(self, dados, anexos=None):
-        conteúdo = json.dumps(dados, ensure_ascii=False)
+    def conferir_rascunho(self, esperado):
+        # O selo inclui as mudanças do arquivo, mesmo quando o novo PDF tem o mesmo nome.
+        self.db.execute('BEGIN IMMEDIATE')
+        atual = self.db.execute('SELECT dados FROM rascunho WHERE id=1').fetchone()
+        selo = selo_rascunho(atual['dados']) if atual else None
+        if selo != esperado:
+            raise RascunhoAlterado()
+
+    def salvar_rascunho(self, dados, anexos=None, *, esperado=None):
+        conteúdo = json.dumps({**dados, 'versão': uuid4().hex}, ensure_ascii=False)
         with self.db:
+            self.conferir_rascunho(esperado)
             if anexos is None:
-                self.db.execute('UPDATE rascunho SET dados=? WHERE id=1 AND dados<>?', (conteúdo, conteúdo))
+                if esperado is None:
+                    raise RascunhoAlterado()
+                self.db.execute('UPDATE rascunho SET dados=? WHERE id=1', (conteúdo,))
             else:
                 self.db.execute(
                     'INSERT INTO rascunho VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET '
@@ -446,9 +468,11 @@ class Repositorio:
                     (conteúdo, *anexos),
                 )
         self.ao_salvar()
+        return selo_rascunho(conteúdo)
 
-    def descartar_rascunho(self):
+    def descartar_rascunho(self, esperado=None):
         with self.db:
+            self.conferir_rascunho(esperado)
             self.db.execute('DELETE FROM rascunho WHERE id=1')
         self.ao_salvar()
 
@@ -463,7 +487,7 @@ class Repositorio:
             )
         self.ao_salvar()
 
-    def cadastrar(self, dados, demonstrativo, comprovante, logo=None, *, total_relatorio='', total_medico_relatorio='', concluir_rascunho=False):
+    def cadastrar(self, dados, demonstrativo, comprovante, logo=None, *, total_relatorio='', total_medico_relatorio='', concluir_rascunho=False, selo_esperado=None):
         dados = validar(dados)
         codigo = uuid4().hex[:12].upper()
         if isinstance(demonstrativo, bytes):
@@ -482,6 +506,8 @@ class Repositorio:
         colunas = ', '.join(dados)
         valores = ', '.join(':' + chave for chave in dados)
         with self.db:
+            if concluir_rascunho:
+                self.conferir_rascunho(selo_esperado)
             self.db.execute(f'INSERT INTO repasse ({colunas}) VALUES ({valores})', dados)
             self._guardar(codigo, 'demonstrativo', 'demonstrativo.pdf', demonstrativo)
             self._guardar(codigo, 'recibo', 'recibo-para-assinar.pdf', recibo)
@@ -1240,6 +1266,8 @@ class AssistenteRecibo:
         self.comprovante_bytes = None
         self.rascunho_timer = None
         self.anexos_alterados = False
+        self.selo_rascunho = None
+        self.conflito_rascunho = False
         self.indice = None
         self.opções = []
         self.resumos = 0
@@ -1304,6 +1332,7 @@ class AssistenteRecibo:
         if rascunho is None:
             return
         dados, self.demonstrativo, self.comprovante_bytes = rascunho
+        self.selo_rascunho = dados['selo']
         self.manual = True
         self.arquivo = self.demonstrativo
         self.origem = dados['origem']
@@ -1336,7 +1365,11 @@ class AssistenteRecibo:
                      campos={chave: variável.get() for chave, variável in self.entradas.items()})
         anexos = (self.demonstrativo, self.comprovante_bytes) if self.anexos_alterados else None
         try:
-            self.app.repo.salvar_rascunho(dados, anexos)
+            self.selo_rascunho = self.app.repo.salvar_rascunho(dados, anexos, esperado=self.selo_rascunho)
+        except RascunhoAlterado as erro:
+            self.conflito_rascunho = True
+            self.erro.configure(text=str(erro))
+            return False
         except (OSError, sqlite3.Error) as erro:
             self.erro.configure(text=f'Não foi possível guardar o rascunho: {erro}')
             return False
@@ -1344,9 +1377,12 @@ class AssistenteRecibo:
         return True
 
     def guardar_e_fechar(self):
-        if not self.salvar_rascunho():
+        salvo = self.salvar_rascunho()
+        if not salvo and (not self.conflito_rascunho or not messagebox.askyesno(
+                'Rascunho alterado', 'Fechar esta janela e manter a versão guardada pela outra janela?',
+                parent=self.janela)):
             return False
-        foi_guardado = self.demonstrativo is not None
+        foi_guardado = salvo and self.demonstrativo is not None
         self.janela.destroy()
         self.app.atualizar_atalho_rascunho()
         if foi_guardado:
@@ -1359,7 +1395,11 @@ class AssistenteRecibo:
             return
         self.cancelar_timer()
         try:
-            self.app.repo.descartar_rascunho()
+            self.app.repo.descartar_rascunho(self.selo_rascunho)
+        except RascunhoAlterado:
+            self.conflito_rascunho = True
+            self.guardar_e_fechar()
+            return
         except sqlite3.Error as erro:
             self.erro.configure(text=str(erro))
             return
@@ -1699,12 +1739,14 @@ class AssistenteRecibo:
                 self.dados_validados = validar(dados)
             else:
                 self.avançar.configure(state='disabled')
-                self.cancelar_timer()
+                if not self.salvar_rascunho():
+                    self.avançar.configure(state='normal')
+                    return
                 codigo = self.app.repo.cadastrar(
                     dados, self.demonstrativo, self.comprovante_bytes, self.app.logo_recibo,
                     total_relatorio=self.página.saldo if self.página else '',
                     total_medico_relatorio=self.página.total_médico if self.página else '',
-                    concluir_rascunho=True)
+                    concluir_rascunho=True, selo_esperado=self.selo_rascunho)
                 self.janela.destroy()
                 self.app.atualizar_atalho_rascunho()
                 self.app.busca.set('')
