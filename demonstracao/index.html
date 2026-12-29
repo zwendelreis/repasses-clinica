@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Repasses da clínica · Demonstração</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f2;color:#163b34;font:16px/1.5 system-ui,sans-serif}header{background:#113f36;color:white;padding:29px 0}main,header>div{width:min(940px,calc(100% - 32px));margin:auto}h1{margin:0;font-size:clamp(28px,6vw,43px);line-height:1.15;letter-spacing:-.035em}header p{color:#dcf0e7;margin:9px 0 0}main{padding:22px 0 40px;display:grid;gap:15px}section,dialog{background:white;border:1px solid #cfded4;border-radius:14px;padding:20px}h2{font-size:22px;margin:0 0 12px}h3{margin:0}p{margin:6px 0 12px}button,a.download{font:inherit;font-weight:650;color:#173d34;background:white;border:1px solid #a6bdb1;padding:8px 12px;border-radius:7px;cursor:pointer;text-decoration:none;min-height:42px;display:inline-flex;align-items:center}button.primary{background:#14614f;color:white;border-color:#14614f}button:disabled{opacity:.55;cursor:default}.actions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.pill{background:#e1f0e8;border-radius:7px;padding:4px 9px;font-size:.9rem;display:inline-block}.docs{display:grid;gap:8px}.doc{border-top:1px solid #dce8e0;padding:9px 0;display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap}.muted{color:#4e655d}.status{margin:0;min-height:1.5em}dialog{width:min(620px,calc(100% - 24px));color:inherit}dialog::backdrop{background:#103a3390}textarea{display:block;width:100%;min-height:170px;padding:9px;font:inherit;color:inherit;border:1px solid #a6bdb1;border-radius:7px}a:focus-visible,button:focus-visible,textarea:focus-visible{outline:3px solid #168968;outline-offset:3px}[hidden]{display:none!important}
+</style></head>
+<body><header><div><h1>Repasses da clínica</h1><p>Demonstração com dados fictícios</p></div></header>
+<main>
+<section><h2>Histórico de repasses</h2><p class="muted">Teste a preparação do e-mail e a devolução do recibo pelo médico.</p>
+<button id="new" class="primary">Cadastrar repasse de exemplo</button></section>
+<section id="detail" hidden>
+<span id="stage" class="pill"></span>
+<h2>Luísa Açucena · R$ 1.250,50</h2><p class="muted">Clínica Exemplo · 1 a 15/12/2026 · Pix em 29/12/2026</p>
+<div class="docs">
+<div class="doc"><strong>Demonstrativo do repasse</strong><a class="download" href="demonstrativo.pdf" download>Baixar demonstrativo</a></div>
+<div class="doc"><strong>Recibo para assinatura</strong><a class="download" href="recibo.pdf" download>Baixar recibo</a></div>
+<div class="doc"><strong>Comprovante do Pix</strong><span class="muted">Anexo interno simulado</span></div>
+<div class="doc"><strong>Recibo assinado</strong><span id="returned" class="muted">Pendente</span></div>
+</div>
+<div class="actions"><button id="prepare" class="primary">Preparar envio</button><button id="send" disabled>Simular e-mail enviado</button><button id="receive" disabled>Simular devolução do recibo</button></div>
+<p id="status" class="status muted" role="status"></p>
+</section>
+</main>
+<dialog id="compose"><h2>E-mail ao médico</h2><p>Na versão de desktop, a clínica anexa os dois PDFs ao e-mail.</p>
+<label for="message">Mensagem</label><textarea id="message" readonly>Assunto: Repasse de honorários — 1 a 15/12/2026
+
+Olá, Luísa Açucena.
+
+Seguem o demonstrativo do período de 1 a 15/12/2026 e o recibo do Pix de R$ 1.250,50, realizado em 29/12/2026.
+
+Após conferir o recebimento, acesse https://assinador.iti.br/, carregue apenas o PDF do recibo e autorize a assinatura. Depois, responda a este e-mail anexando o PDF assinado.
+
+Clínica Exemplo</textarea>
+<div class="actions"><button id="copy">Copiar mensagem</button><form method="dialog"><button>Fechar</button></form></div>
+<p id="copy-status" class="status" role="status"></p></dialog>
+<script>
+'use strict';
+const get = id => document.getElementById(id);
+const compose = get('compose');
+const status = get('status');
+function stage(label, note) {
+  get('stage').textContent = label;
+  status.textContent = note;
+}
+get('new').onclick = () => {
+  get('detail').hidden = false;
+  get('new').disabled = true;
+  stage('Pronto para envio', 'O demonstrativo e o recibo de exemplo estão disponíveis.');
+  get('prepare').focus();
+};
+get('prepare').onclick = () => {
+  compose.showModal();
+  get('send').disabled = get('receive').dataset.sent === 'true';
+};
+get('copy').onclick = async () => {
+  const message = get('message');
+  try {
+    await navigator.clipboard.writeText(message.value);
+    get('copy-status').textContent = 'Mensagem copiada.';
+  } catch {
+    message.select();
+    get('copy-status').textContent = 'Texto selecionado. Use o comando de copiar do dispositivo.';
+  }
+};
+get('send').onclick = () => {
+  get('send').disabled = true;
+  get('receive').disabled = false;
+  get('receive').dataset.sent = 'true';
+  stage('Aguardando assinatura', 'Envio simulado. Agora teste a devolução do recibo.');
+};
+get('receive').onclick = () => {
+  get('receive').disabled = true;
+  get('returned').textContent = 'Arquivado na simulação';
+  stage('Recibo arquivado', 'Fluxo concluído na demonstração. Nenhum e-mail ou documento foi enviado ao Gov.br.');
+};
+</script></body></html>

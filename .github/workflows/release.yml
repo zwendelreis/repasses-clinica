@@ -1,0 +1,44 @@
+name: Publicar versão Windows
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicacao-windows
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Conferir versão e empacotar
+        shell: bash
+        run: |
+          set -euo pipefail
+          versao="$(cat VERSION)"
+          [[ "$versao" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'VERSAO=%s\n' "$versao" >> "$GITHUB_ENV"
+          python3 -m py_compile RepassesClinica.pyw AtualizarEAbrir.pyw
+          zip repasses-atualizacao.zip RepassesClinica.pyw
+          zip Repasses-da-Clinica-Windows.zip Abrir-Repasses.cmd AtualizarEAbrir.pyw RepassesClinica.pyw VERSION LEIA-ME.txt
+          unzip -t repasses-atualizacao.zip
+          unzip -t Repasses-da-Clinica-Windows.zip
+      - name: Publicar no GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$VERSAO" >/dev/null 2>&1; then
+            echo "A versão $VERSAO já foi publicada."
+            exit 0
+          fi
+          gh release create "$VERSAO" --target "$GITHUB_SHA" --latest --generate-notes \
+            repasses-atualizacao.zip Repasses-da-Clinica-Windows.zip

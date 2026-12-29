@@ -1,0 +1,136 @@
+"""Inicializador local e atualização do aplicativo a partir dos Releases."""
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from zipfile import BadZipFile, ZipFile
+import json
+import os
+import re
+import runpy
+import subprocess
+import sys
+
+PASTA = Path(__file__).resolve().parent
+APP = 'RepassesClinica.pyw'
+BASE = (PASTA / 'VERSION').read_text(encoding='ascii').strip()
+REPO = 'zwendelreis/repasses-clinica'
+API = f'https://api.github.com/repos/{REPO}/releases'
+DADOS = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local' / 'share') / 'RepassesClinica'
+VERSOES = DADOS / 'versoes'
+ATUALIZACAO = 'repasses-atualizacao.zip'
+LIMITE = 2 * 1024 * 1024
+HOSTS = {'api.github.com', 'github.com', 'release-assets.githubusercontent.com',
+         'objects.githubusercontent.com'}
+
+
+def versão(valor):
+    if not isinstance(valor, str) or not re.fullmatch(r'v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}', valor):
+        raise ValueError('Versão inválida.')
+    return tuple(map(int, valor[1:].split('.')))
+
+
+class RedirecionamentoGitHub(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        url = urlsplit(newurl)
+        if url.scheme != 'https' or url.netloc not in HOSTS:
+            raise ValueError('Redirecionamento inesperado.')
+        próxima = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if próxima and url.netloc != 'api.github.com':
+            próxima.remove_header('Authorization')
+        return próxima
+
+
+def obter(url, aceita, token=None):
+    cabeçalhos = {'Accept': aceita, 'User-Agent': 'RepassesClinica'}
+    pedido = Request(url, headers=cabeçalhos)
+    if token:
+        if urlsplit(url).netloc != 'api.github.com':
+            raise ValueError('Destino inválido para a credencial.')
+        pedido.add_unredirected_header('Authorization', 'Bearer ' + token)
+    with build_opener(RedirecionamentoGitHub()).open(pedido, timeout=4) as resposta:
+        resultado = resposta.read(LIMITE + 1)
+    if len(resultado) > LIMITE:
+        raise ValueError('Pacote acima do limite.')
+    return resultado
+
+
+def versoes_locais():
+    fontes = [(versão(BASE), BASE, PASTA / APP)]
+    if VERSOES.is_dir():
+        for arquivo in VERSOES.glob('v*.pyw'):
+            try:
+                fontes.append((versão(arquivo.stem), arquivo.stem, arquivo))
+            except ValueError:
+                continue
+    return sorted(fontes, reverse=True)
+
+
+def instalar_versão():
+    token = os.environ.get('REPASSES_GITHUB_TOKEN')
+    release = json.loads(obter(API + '/latest', 'application/vnd.github+json', token))
+    tag = release['tag_name']
+    if release.get('draft') or release.get('prerelease') or versão(tag) <= versoes_locais()[0][0]:
+        return
+    arquivos = [item for item in release['assets'] if item['name'] == ATUALIZACAO]
+    if len(arquivos) != 1:
+        raise ValueError('Pacote da versão indisponível.')
+    item = arquivos[0]
+    digest = item.get('digest') or ''
+    id_arquivo = item['id']
+    if not re.fullmatch(r'sha256:[a-f0-9]{64}', digest) or type(id_arquivo) is not int or id_arquivo <= 0:
+        raise ValueError('Metadados do pacote inválidos.')
+    url = (f'{API}/assets/{id_arquivo}' if token else
+           f'https://github.com/{REPO}/releases/download/{tag}/{ATUALIZACAO}')
+    zip_bytes = obter(url, 'application/octet-stream', token)
+    if sha256(zip_bytes).hexdigest() != digest.removeprefix('sha256:'):
+        raise ValueError('A soma de verificação do pacote diverge.')
+    with ZipFile(BytesIO(zip_bytes)) as pacote:
+        if pacote.namelist() != [APP] or pacote.getinfo(APP).file_size > LIMITE:
+            raise ValueError('Conteúdo inesperado na atualização.')
+        código = pacote.read(APP)
+    compile(código, APP, 'exec')
+
+    VERSOES.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=VERSOES, prefix='.atualizacao-', delete=False) as provisório:
+        provisório.write(código)
+        caminho = Path(provisório.name)
+    try:
+        caminho.replace(VERSOES / (tag + '.pyw'))
+    finally:
+        caminho.unlink(missing_ok=True)
+
+
+def checar():
+    try:
+        instalar_versão()
+    except (BadZipFile, HTTPError, KeyError, OSError, RuntimeError, SyntaxError, TypeError, URLError, ValueError):
+        # A instalação existente permanece utilizável quando o GitHub está indisponível.
+        return
+
+
+def abrir():
+    try:
+        subprocess.run([sys.executable, __file__, '--verificar'], timeout=9,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for _, tag, arquivo in versoes_locais():
+        os.environ['REPASSES_VERSAO_LOCAL'] = tag
+        try:
+            runpy.run_path(str(arquivo), run_name='__main__')
+            return
+        except Exception:
+            if arquivo == PASTA / APP:
+                raise
+            try:
+                arquivo.rename(arquivo.with_suffix(f'.{os.getpid()}.falha'))
+            except OSError:
+                pass
+
+
+if __name__ == '__main__':
+    checar() if sys.argv[1:] == ['--verificar'] else abrir()
