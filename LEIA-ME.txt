@@ -53,8 +53,9 @@ versões estáveis de zwendelreis/repasses-clinica no GitHub. Se houver uma
 versão mais nova, ele confere o SHA-256 informado pelo GitHub e instala
 somente o arquivo do aplicativo em %LOCALAPPDATA%\RepassesClinica\versoes.
 O banco e os PDFs ficam no mesmo lugar. Quando a consulta falha, a versão
-já disponível abre normalmente. A consulta pode acrescentar até 9 segundos
-à abertura.
+já disponível abre normalmente. A consulta pode acrescentar até 5 segundos
+à abertura. Se levar mais tempo, ela continua em segundo plano e a versão
+baixada entra na próxima abertura.
 
 A atualização depende de uma Release publicada com repasses-atualizacao.zip.
 Para um repositório privado, configure uma credencial do GitHub com leitura

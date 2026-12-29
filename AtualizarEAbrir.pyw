@@ -51,7 +51,7 @@ def obter(url, aceita, token=None):
         if urlsplit(url).netloc != 'api.github.com':
             raise ValueError('Destino inválido para a credencial.')
         pedido.add_unredirected_header('Authorization', 'Bearer ' + token)
-    with build_opener(RedirecionamentoGitHub()).open(pedido, timeout=4) as resposta:
+    with build_opener(RedirecionamentoGitHub()).open(pedido, timeout=12) as resposta:
         resultado = resposta.read(LIMITE + 1)
     if len(resultado) > LIMITE:
         raise ValueError('Pacote acima do limite.')
@@ -114,8 +114,12 @@ def checar():
 
 def abrir():
     try:
-        subprocess.run([sys.executable, __file__, '--verificar'], timeout=9,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        verificação = subprocess.Popen(
+            [sys.executable, __file__, '--verificar'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        # Em uma conexão lenta, deixe a verificação terminar em segundo plano.
+        verificação.wait(timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         pass
     for _, tag, arquivo in versoes_locais():
