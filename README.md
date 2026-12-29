@@ -36,10 +36,16 @@ Fluxo de trabalho
    selecione o recibo e clique em Preparar envio. Salve os arquivos e copie
    a mensagem. No e-mail da clínica, anexe o demonstrativo individual e
    o recibo para assinatura. Depois, use Marcar como enviado.
-5. O médico acessa https://www.gov.br/pt-br/servicos/assinatura-eletronica
-   e toca em Iniciar. Pelo app gov.br, pode escolher Assinar documentos
-   digitalmente. Ele assina apenas o recibo e responde ao e-mail com o PDF.
-   Anexe a resposta ao registro. Use Validar assinatura para abrir o ITI.
+5. Em Preparar envio, escolha Gov.br ou Certificado ICP-Brasil.
+   No celular, o médico pode abrir diretamente o app gov.br e escolher
+   Assinar documentos digitalmente. Com certificado pessoal ICP-Brasil,
+   ele pode usar a opção Assinar PDF no Assinador Serpro, no padrão PAdES.
+   Ele assina apenas o recibo e responde ao e-mail com o PDF. Anexe a resposta
+   ao registro. Use Validar assinatura para abrir o ITI.
+
+Na revisão, o total do médico vem da coluna MÉDICO do demonstrativo.
+O valor pago é o que constará no recibo. A linha Total do repasse,
+que registra o saldo da clínica, continua disponível no PDF exportado.
 
 Cada arquivo pode ter até 20 MB. O valor quitado é confirmado pela clínica
 com base no Pix efetuado. O Pix continua sendo feito no banco da clínica,

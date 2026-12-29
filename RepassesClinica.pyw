@@ -20,6 +20,8 @@ from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 
 ASSINADOR = 'https://www.gov.br/pt-br/servicos/assinatura-eletronica'
+SERPRO = 'https://artefatos-assinador.serpro.gov.br/'
+MÉTODOS_ASSINATURA = ('Gov.br', 'Certificado ICP-Brasil')
 VALIDAR = 'https://validar.iti.gov.br/'
 MAX_DOCUMENTO = 20 * 1024 * 1024
 FONTE_LEITOR = (
@@ -327,7 +329,7 @@ def gerar_recibo(dados, codigo, logo=None):
         f'<< /Length {len(fluxo)} >>\nstream\n{fluxo}endstream',
         *objetos_extra,
     ]
-    pdf = '%PDF-1.4\n'
+    pdf = '%PDF-1.7\n'
     posições = []
     for número, objeto in enumerate(objetos, 1):
         posições.append(len(pdf))
@@ -340,16 +342,28 @@ def gerar_recibo(dados, codigo, logo=None):
     return pdf.encode('ascii')
 
 
-def mensagem(repasse):
+def mensagem(repasse, método='Gov.br'):
+    if método not in MÉTODOS_ASSINATURA:
+        raise ValueError('Escolha uma forma de assinatura.')
+    if método == 'Certificado ICP-Brasil':
+        instruções = (
+            "Assine somente o recibo com seu certificado pessoal ICP-Brasil. "
+            f"Se precisar de um programa, use o Assinador Serpro ({SERPRO}) e escolha Assinar PDF. "
+            "Nas configurações, use o padrão PAdES ICP-Brasil."
+        )
+    else:
+        instruções = (
+            "No celular, abra diretamente o aplicativo gov.br e escolha Assinar documentos digitalmente. "
+            "Use uma conta prata ou ouro e selecione somente o PDF do recibo. "
+            f"Se preferir o navegador, o acesso oficial está em {ASSINADOR}, no botão Iniciar."
+        )
     assunto = f"Repasse de honorários — {repasse['periodo']} — {repasse['clinica']}"
     corpo = (
         f"Olá, {repasse['medico']}.\n\n"
         f"Seguem o demonstrativo do período de {repasse['periodo']} e o recibo do pagamento "
         f"de {brl(repasse['centavos'])}, realizado em {data_br(repasse['data'])} ({repasse['forma']}).\n\n"
-        f"Para assinar, abra a página oficial {ASSINADOR} e selecione Iniciar. "
-        "No celular, você também pode abrir o aplicativo gov.br e escolher "
-        "Assinar documentos digitalmente. Use uma conta prata ou ouro e assine somente o recibo. "
-        "Baixe o PDF assinado e responda a este e-mail com o arquivo anexado.\n\n"
+        f"{instruções}\n\n"
+        "Salve o PDF assinado e responda a este e-mail com o arquivo anexado.\n\n"
         f"Obrigado,\n{repasse['clinica']}"
     )
     return assunto, corpo
@@ -462,7 +476,7 @@ class Repositorio:
             self.db.execute('UPDATE repasse SET enviado=? WHERE id=? AND enviado IS NULL',
                             (datetime.now().isoformat(timespec='minutes'), codigo))
 
-    def exportar_envio(self, codigo, destino):
+    def exportar_envio(self, codigo, destino, método='Gov.br'):
         pasta = Path(destino) / ('Envio-' + codigo + '-' + uuid4().hex[:6])
         with TemporaryDirectory(prefix='.repasses-', dir=destino) as temporária:
             preparo = Path(temporária) / 'arquivos'
@@ -470,7 +484,7 @@ class Repositorio:
             for tipo in ('demonstrativo', 'recibo'):
                 arquivo = self.documento(codigo, tipo)
                 (preparo / arquivo['nome']).write_bytes(arquivo['conteudo'])
-            assunto, corpo = mensagem(self.repasse(codigo))
+            assunto, corpo = mensagem(self.repasse(codigo), método)
             (preparo / 'mensagem.txt').write_text(f'Assunto: {assunto}\n\n{corpo}\n', encoding='utf-8')
             preparo.rename(pasta)
         return pasta
@@ -784,17 +798,32 @@ class Aplicativo:
 
     def preparar_envio(self):
         codigo = self.selecionado()
-        assunto, corpo = mensagem(self.repo.repasse(codigo))
+        repasse = self.repo.repasse(codigo)
         janela = self.janela('Preparar e-mail do repasse')
         quadro = ttk.Frame(janela, padding=18)
         quadro.pack(fill='both', expand=True)
         ttk.Label(quadro, text='E-mail ao médico', style='Section.TLabel').pack(anchor='w')
         ttk.Label(quadro, text='Salve os dois PDFs, copie a mensagem e envie pelo e-mail da clínica.',
                   wraplength=525).pack(anchor='w', pady=(4, 10))
+        assinatura = tk.StringVar(janela, value=MÉTODOS_ASSINATURA[0])
+        seleção = ttk.Frame(quadro)
+        seleção.pack(fill='x', pady=(0, 8))
+        ttk.Label(seleção, text='Como o médico vai assinar').pack(side='left')
+        opções = ttk.Combobox(seleção, textvariable=assinatura, values=MÉTODOS_ASSINATURA,
+                              state='readonly', width=25)
+        opções.pack(side='left', padx=8)
         texto = tk.Text(quadro, wrap='word', width=72, height=15, font='TkDefaultFont', padx=8, pady=8)
         texto.pack(fill='both', expand=True)
-        texto.insert('1.0', f'Assunto: {assunto}\n\n{corpo}')
-        texto.configure(state='disabled')
+
+        def atualizar_prévia(_evento=None):
+            assunto, corpo = mensagem(repasse, assinatura.get())
+            texto.configure(state='normal')
+            texto.delete('1.0', 'end')
+            texto.insert('1.0', f'Assunto: {assunto}\n\n{corpo}')
+            texto.configure(state='disabled')
+
+        opções.bind('<<ComboboxSelected>>', atualizar_prévia)
+        atualizar_prévia()
         aviso = ttk.Label(quadro, wraplength=525)
         aviso.pack(anchor='w', pady=(6, 0))
         ações = ttk.Frame(quadro)
@@ -810,15 +839,20 @@ class Aplicativo:
             if not destino:
                 return
             try:
-                pasta = self.repo.exportar_envio(codigo, destino)
+                pasta = self.repo.exportar_envio(codigo, destino, assinatura.get())
                 aviso.configure(text=f'Arquivos para envio em {pasta}')
             except OSError as erro:
                 messagebox.showerror('Falha ao salvar os arquivos', str(erro), parent=janela)
 
         ttk.Button(ações, text='Salvar arquivos para envio', command=exportar).pack(side='left')
-        ttk.Button(ações, text='Copiar assunto', command=lambda: copiar(assunto, 'Assunto')).pack(side='left', padx=6)
-        ttk.Button(ações, text='Copiar mensagem', command=lambda: copiar(corpo, 'Texto')).pack(side='left')
-        ttk.Button(ações, text='Serviço oficial Gov.br', command=self.abrir_assinador).pack(side='left', padx=6)
+        links = ttk.Frame(quadro)
+        links.pack(anchor='w', pady=(8, 0))
+        ttk.Button(ações, text='Copiar assunto',
+                   command=lambda: copiar(mensagem(repasse, assinatura.get())[0], 'Assunto')).pack(side='left', padx=6)
+        ttk.Button(ações, text='Copiar mensagem',
+                   command=lambda: copiar(mensagem(repasse, assinatura.get())[1], 'Texto')).pack(side='left')
+        ttk.Button(links, text='Serviço oficial Gov.br', command=self.abrir_assinador).pack(side='left')
+        ttk.Button(links, text='Assinador Serpro', command=self.abrir_serpro).pack(side='left', padx=6)
 
     def marcar_enviado(self):
         codigo = self.selecionado()
@@ -875,6 +909,11 @@ class Aplicativo:
     def abrir_assinador():
         import webbrowser
         webbrowser.open(ASSINADOR)
+
+    @staticmethod
+    def abrir_serpro():
+        import webbrowser
+        webbrowser.open(SERPRO)
 
     @staticmethod
     def abrir_validador():
@@ -1022,8 +1061,7 @@ class AssistenteRecibo:
         período = origem.período if self.etapa == 0 and origem else entradas['periodo'].get()
         linhas = [('Médico', nome), ('Período', período)]
         if origem:
-            linhas.extend((('Total do médico', 'R$ ' + origem.total_médico),
-                           ('Saldo no relatório', 'R$ ' + origem.saldo)))
+            linhas.append(('Total do médico no relatório', 'R$ ' + origem.total_médico))
         if self.etapa >= 2 and entradas['valor'].get().strip():
             try:
                 valor = brl(ler_valor(entradas['valor'].get().strip()))
