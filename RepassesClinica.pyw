@@ -14,7 +14,6 @@ from urllib.request import urlopen
 from zipfile import BadZipFile
 import zlib
 from tempfile import TemporaryDirectory
-import textwrap
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
@@ -28,21 +27,24 @@ FONTE_LEITOR = (
     'pypdf-6.21.4-py3-none-any.whl'
 )
 SHA_LEITOR = '33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c'
-PALETA = {'fundo': '#EDF2FB', 'branco': '#FFFFFF', 'marinho': '#071845',
-          'azul': '#163CBB', 'texto': '#13244A', 'suave': '#49597C', 'borda': '#C8D5EE'}
+PALETA = {'fundo': '#F4F6FA', 'branco': '#FFFFFF', 'marinho': '#101C39',
+          'azul': '#244CC9', 'texto': '#14213D', 'suave': '#566480', 'borda': '#E0E6F0',
+          'tinta': '#EDF2FF', 'erro': '#A32837'}
 PASTA_DADOS = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local' / 'share') / 'RepassesClinica'
 DOCUMENTOS = {
     'demonstrativo': ('Demonstrativo do repasse', 'demonstrativo.pdf'),
     'recibo': ('Recibo para assinatura', 'recibo-para-assinar.pdf'),
-    'pix': ('Comprovante do Pix', 'comprovante-pix'),
+    'pix': ('Comprovante do pagamento', 'comprovante'),
     'assinado': ('Recibo assinado', 'recibo-assinado.pdf'),
 }
-CAMPOS = (
-    ('clinica', 'Nome da clínica'), ('cnpj', 'CNPJ da clínica'),
+DADOS_RECIBO = (
     ('medico', 'Nome do médico'), ('cpf', 'CPF do médico'),
-    ('periodo', 'Período do repasse'), ('valor', 'Valor pago (R$)'),
-    ('data', 'Data do Pix (DD/MM/AAAA)'), ('cidade', 'Local do pagamento (cidade/UF)'),
+    ('clinica', 'Nome da clínica'), ('cnpj', 'CNPJ da clínica'),
+    ('periodo', 'Período do repasse'), ('cidade', 'Local do pagamento'),
 )
+FORMAS = ('Pix', 'Transferência bancária', 'Dinheiro', 'Cartão', 'Cheque', 'Outra')
+ETAPAS = ('Relatório', 'Dados do recibo', 'Pagamento', 'Revisão')
+SITUACOES = ('Pronto para envio', 'Aguardando assinatura', 'Recibo arquivado')
 
 
 def brl(centavos):
@@ -60,25 +62,36 @@ def ler_valor(valor):
     return centavos
 
 
-def validar(dados):
-    dados = {chave: ' '.join(valor.split()) for chave, valor in dados.items()}
-    for chave, titulo in CAMPOS:
-        if not 1 <= len(dados[chave]) <= 120:
+def validar_identidade(dados):
+    identidade = {chave: ' '.join(dados[chave].split()) for chave, _ in DADOS_RECIBO}
+    for chave, titulo in DADOS_RECIBO:
+        if not 1 <= len(identidade[chave]) <= 120:
             raise ValueError(f'Preencha o campo {titulo} com até 120 caracteres.')
-    for chave, regex, titulo in (
+    for chave, padrão, título in (
         ('cnpj', r'[A-Z0-9]{12}[0-9]{2}', 'CNPJ'),
         ('cpf', r'[0-9]{11}', 'CPF'),
     ):
-        if not re.fullmatch(regex, re.sub(r'[./\s-]', '', dados[chave]).upper()):
-            raise ValueError(f'Confira o formato do {titulo}.')
-    if len(dados['referencia_pix']) > 80:
-        raise ValueError('O identificador do Pix deve ter até 80 caracteres.')
+        if not re.fullmatch(padrão, re.sub(r'[./\s-]', '', identidade[chave]).upper()):
+            raise ValueError(f'Confira o formato do {título}.')
+    return identidade
+
+
+def validar(dados):
+    identidade = validar_identidade(dados)
+    método = dados.get('forma', 'Pix').strip()
+    if método not in FORMAS:
+        raise ValueError('Selecione a forma de pagamento.')
+    referência = ' '.join(dados.get('referencia_pix', '').split())
+    if len(referência) > 80:
+        raise ValueError('A referência do pagamento deve ter até 80 caracteres.')
     try:
-        dados['data'] = datetime.strptime(dados['data'], '%d/%m/%Y').date().isoformat()
-    except ValueError as exc:
-        raise ValueError('Informe uma data válida no formato DD/MM/AAAA.') from exc
-    dados['centavos'] = ler_valor(dados.pop('valor'))
-    return dados
+        pagamento = datetime.strptime(dados['data'].strip(), '%d/%m/%Y').date()
+    except ValueError as erro:
+        raise ValueError('Informe a data do pagamento no formato DD/MM/AAAA.') from erro
+    if pagamento > date.today():
+        raise ValueError('Informe a data de um pagamento já realizado.')
+    return dict(identidade, forma=método, referencia_pix=referência,
+                centavos=ler_valor(dados['valor'].strip()), data=pagamento.isoformat())
 
 
 def data_br(iso):
@@ -201,17 +214,23 @@ def gerar_recibo(dados, codigo, logo=None):
                 0.76 if letra.isupper() else 0.60 for letra in linha
             )
 
-        linhas = []
-        for parágrafo in textwrap.wrap(valor, max(1, int(largura / (tamanho * 0.54)))):
-            while largura_aproximada(parágrafo) > largura:
-                limite = len(parágrafo) - 1
-                while largura_aproximada(parágrafo[:limite]) > largura:
-                    limite -= 1
-                quebra = parágrafo.rfind(' ', 0, limite + 1)
-                corte = quebra if quebra > 0 else limite
-                linhas.append(parágrafo[:corte])
-                parágrafo = parágrafo[corte:].lstrip()
-            linhas.append(parágrafo)
+        linhas, atual = [], ''
+        for palavra in valor.split():
+            proposta = f'{atual} {palavra}' if atual else palavra
+            if largura_aproximada(proposta) <= largura:
+                atual = proposta
+                continue
+            if atual:
+                linhas.append(atual)
+            while largura_aproximada(palavra) > largura:
+                limite = 1
+                while largura_aproximada(palavra[:limite + 1]) <= largura:
+                    limite += 1
+                linhas.append(palavra[:limite])
+                palavra = palavra[limite:]
+            atual = palavra
+        if atual:
+            linhas.append(atual)
         for índice, linha in enumerate(linhas):
             texto(linha, x, y - índice * 16, **estilo)
         return y - len(linhas) * 16
@@ -224,19 +243,23 @@ def gerar_recibo(dados, codigo, logo=None):
     texto(f"CNPJ {dados['cnpj']}", 42, 729, tamanho=9, cor=cinza)
     texto('Recibo de quitação de repasse', 42, 692, fonte='H', tamanho=23)
     texto(f'REPASSE {codigo}', 42, 666, tamanho=9, cor=azul)
-    texto('VALOR RECEBIDO · PIX', 57, 619, fonte='H', tamanho=9, cor=cinza)
+    método = dados.get('forma', 'Pix')
+    texto('VALOR RECEBIDO', 57, 619, fonte='H', tamanho=9, cor=cinza)
+    texto(método, 343, 595, fonte='H', tamanho=11, cor=azul)
+    texto(f"Pagamento em {data_br(dados['data'])}", 343, 577, tamanho=9, cor=cinza)
     texto(brl(dados['centavos']), 57, 584, fonte='H', tamanho=24, cor=azul)
     bloco(f"Período: {dados['periodo']}", 57, 562, 475, tamanho=9, cor=cinza)
     texto('Declaração de recebimento', 42, 513, fonte='H', tamanho=14)
     declaração = (
         f"Eu, {dados['medico']}, CPF {dados['cpf']}, declaro que recebi de {dados['clinica']}, "
-        f"CNPJ {dados['cnpj']}, o valor de {brl(dados['centavos'])}, pago por Pix em "
-        f"{data_br(dados['data'])}, em {dados['cidade']}, referente ao repasse de honorários do "
-        f"período de {dados['periodo']}. Dou quitação ao valor deste repasse."
+        f"CNPJ {dados['cnpj']}, o valor de {brl(dados['centavos'])}, em "
+        f"{data_br(dados['data'])}, no local {dados['cidade']}, pela forma de pagamento "
+        f"{método}. O pagamento refere-se ao repasse de honorários do período de "
+        f"{dados['periodo']}. Dou quitação ao valor recebido neste pagamento."
     )
     y = bloco(declaração, 42, 487, 512, tamanho=11)
     if dados['referencia_pix']:
-        bloco(f"Identificador do Pix: {dados['referencia_pix']}", 42, y - 10, 512, tamanho=9, cor=cinza)
+        bloco(f"Referência do pagamento: {dados['referencia_pix']}", 42, y - 10, 512, tamanho=9, cor=cinza)
     texto('Assinatura eletrônica do recebedor', 42, 215, fonte='H', tamanho=11)
     texto('Documento emitido para confirmação do repasse de honorários.', 42, 45, tamanho=9, cor=cinza)
 
@@ -282,8 +305,8 @@ def mensagem(repasse):
     assunto = f"Repasse de honorários — {repasse['periodo']} — {repasse['clinica']}"
     corpo = (
         f"Olá, {repasse['medico']}.\n\n"
-        f"Seguem o demonstrativo do período de {repasse['periodo']} e o recibo do Pix "
-        f"de {brl(repasse['centavos'])}, realizado em {data_br(repasse['data'])}.\n\n"
+        f"Seguem o demonstrativo do período de {repasse['periodo']} e o recibo do pagamento "
+        f"de {brl(repasse['centavos'])}, realizado em {data_br(repasse['data'])} ({repasse['forma']}).\n\n"
         f"Após conferir o recebimento, acesse {ASSINADOR} com sua conta Gov.br prata ou ouro, "
         "carregue apenas o PDF do recibo e autorize a assinatura. Baixe o PDF assinado e "
         "responda a este e-mail com esse arquivo anexado.\n\n"
@@ -305,7 +328,8 @@ class Repositorio:
                 id TEXT PRIMARY KEY, clinica TEXT NOT NULL, cnpj TEXT NOT NULL,
                 medico TEXT NOT NULL, cpf TEXT NOT NULL, periodo TEXT NOT NULL,
                 centavos INTEGER NOT NULL, data TEXT NOT NULL, cidade TEXT NOT NULL,
-                referencia_pix TEXT NOT NULL, criado TEXT NOT NULL, enviado TEXT
+                referencia_pix TEXT NOT NULL, criado TEXT NOT NULL, enviado TEXT,
+                forma TEXT NOT NULL DEFAULT 'Pix', total_relatorio TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS perfil (
                 chave TEXT PRIMARY KEY, valor BLOB NOT NULL
@@ -317,6 +341,14 @@ class Repositorio:
             );
         ''')
 
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            colunas = {linha['name'] for linha in self.db.execute('PRAGMA table_info(repasse)')}
+            if 'forma' not in colunas:
+                self.db.execute("ALTER TABLE repasse ADD COLUMN forma TEXT NOT NULL DEFAULT 'Pix'")
+            if 'total_relatorio' not in colunas:
+                self.db.execute("ALTER TABLE repasse ADD COLUMN total_relatorio TEXT NOT NULL DEFAULT ''")
+
     def perfil(self):
         return dict(self.db.execute('SELECT chave, valor FROM perfil'))
 
@@ -327,7 +359,7 @@ class Repositorio:
                 'ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor', valores.items()
             )
 
-    def cadastrar(self, dados, demonstrativo, comprovante, logo=None):
+    def cadastrar(self, dados, demonstrativo, comprovante, logo=None, total_relatorio=''):
         dados = validar(dados)
         codigo = uuid4().hex[:12].upper()
         if isinstance(demonstrativo, bytes):
@@ -338,7 +370,8 @@ class Repositorio:
             demonstrativo, _ = ler_documento(demonstrativo)
         recibo = gerar_recibo(dados, codigo, logo)
         pix = ler_documento(comprovante, True) if comprovante else None
-        dados.update(id=codigo, criado=datetime.now().isoformat(timespec='seconds'))
+        dados.update(id=codigo, criado=datetime.now().isoformat(timespec='seconds'),
+                     total_relatorio=total_relatorio)
         colunas = ', '.join(dados)
         valores = ', '.join(':' + chave for chave in dados)
         with self.db:
@@ -346,7 +379,7 @@ class Repositorio:
             self._guardar(codigo, 'demonstrativo', 'demonstrativo.pdf', demonstrativo)
             self._guardar(codigo, 'recibo', 'recibo-para-assinar.pdf', recibo)
             if pix:
-                self._guardar(codigo, 'pix', 'comprovante-pix' + pix[1], pix[0])
+                self._guardar(codigo, 'pix', 'comprovante' + pix[1], pix[0])
         return codigo
 
     def _guardar(self, codigo, tipo, nome, conteudo):
@@ -361,7 +394,7 @@ class Repositorio:
         conteudo, extensão = ler_documento(caminho, tipo == 'pix')
         if tipo == 'assinado' and conteudo == self.documento(codigo, 'recibo')['conteudo']:
             raise ValueError('Este é o recibo original. Selecione o PDF devolvido pelo médico após assinar.')
-        nome = 'comprovante-pix' + extensão if tipo == 'pix' else 'recibo-assinado.pdf'
+        nome = 'comprovante' + extensão if tipo == 'pix' else 'recibo-assinado.pdf'
         with self.db:
             self._guardar(codigo, tipo, nome, conteudo)
 
@@ -419,114 +452,171 @@ def linha_status(repasse):
     return 'Pronto para envio'
 
 
+def tema(raiz):
+    raiz.configure(background=PALETA['fundo'])
+    família = 'Segoe UI' if os.name == 'nt' else 'TkDefaultFont'
+    estilo = ttk.Style(raiz)
+    estilo.theme_use('clam')
+    estilo.configure('.', font=(família, 10))
+    estilo.configure('TFrame', background=PALETA['fundo'])
+    estilo.configure('Card.TFrame', background=PALETA['branco'])
+    estilo.configure('Side.TFrame', background=PALETA['marinho'])
+    estilo.configure('TLabel', background=PALETA['fundo'], foreground=PALETA['texto'])
+    for nome, fundo, cor, fonte in (
+        ('Hero', 'fundo', 'texto', (família, 27, 'bold')),
+        ('Brand', 'marinho', 'branco', (família, 13, 'bold')),
+        ('Section', 'branco', 'texto', (família, 14, 'bold')),
+        ('Card', 'branco', 'texto', (família, 10)),
+        ('Quiet', 'branco', 'suave', (família, 10)),
+        ('Hint', 'fundo', 'suave', (família, 10)),
+        ('Total', 'branco', 'azul', (família, 23, 'bold')),
+        ('Error', 'branco', 'erro', (família, 10)),
+        ('Step', 'marinho', 'branco', (família, 10)),
+        ('ActiveStep', 'marinho', 'branco', (família, 11, 'bold')),
+    ):
+        estilo.configure(nome+'.TLabel', background=PALETA[fundo], foreground=PALETA[cor], font=fonte)
+    estilo.configure('Treeview', rowheight=38, fieldbackground=PALETA['branco'],
+                     foreground=PALETA['texto'], borderwidth=0)
+    estilo.configure('Treeview.Heading', padding=(7, 9), background=PALETA['tinta'],
+                     foreground=PALETA['texto'], relief='flat')
+    estilo.map('Treeview', background=[('selected', PALETA['azul'])],
+               foreground=[('selected', PALETA['branco'])])
+    estilo.configure('TButton', background=PALETA['branco'], foreground=PALETA['texto'],
+                     bordercolor=PALETA['borda'], padding=(14, 8), relief='flat')
+    estilo.map('TButton', background=[('active', PALETA['tinta'])])
+    estilo.configure('Small.TButton', padding=(7, 4))
+    estilo.configure('Primary.TButton', background=PALETA['azul'], foreground=PALETA['branco'],
+                     bordercolor=PALETA['azul'], padding=(16, 9))
+    estilo.map('Primary.TButton',
+               background=[('disabled', '#CBD5F2'), ('active', '#18399F')],
+               foreground=[('disabled', '#3D4F7F')])
+    estilo.configure('Side.TButton', background=PALETA['marinho'], foreground=PALETA['branco'],
+                     bordercolor=PALETA['marinho'])
+    estilo.map('Side.TButton', background=[('active', '#24365D')])
+    for campo in ('TEntry', 'TCombobox'):
+        estilo.configure(campo, padding=7, fieldbackground=PALETA['branco'],
+                         foreground=PALETA['texto'], bordercolor=PALETA['borda'])
+
+
 class Aplicativo:
     def __init__(self, raiz, repositorio):
         self.raiz = raiz
         self.repo = repositorio
-        versão_local = os.environ.get('REPASSES_VERSAO_LOCAL', '')
-        raiz.title(' '.join(filter(None, ('Repasses da clínica', versão_local))))
-        raiz.geometry('1050x740')
-        raiz.minsize(850, 640)
-        raiz.option_add('*Font', 'TkDefaultFont')
-        estilo = ttk.Style(raiz)
-        estilo.theme_use('clam')
-        estilo.configure('TFrame', background=PALETA['fundo'])
-        estilo.configure('TLabel', background=PALETA['fundo'], foreground=PALETA['texto'])
-        estilo.configure('TLabelframe', background=PALETA['fundo'], bordercolor=PALETA['borda'])
-        estilo.configure('TLabelframe.Label', background=PALETA['fundo'], foreground=PALETA['marinho'])
-        estilo.configure('Treeview', rowheight=30, fieldbackground=PALETA['branco'],
-                         foreground=PALETA['texto'], bordercolor=PALETA['borda'])
-        estilo.configure('Treeview.Heading', background='#DCE7FB', foreground=PALETA['marinho'])
-        estilo.map('Treeview', background=[('selected', PALETA['azul'])],
-                   foreground=[('selected', PALETA['branco'])])
-        estilo.configure('TButton', background=PALETA['branco'], foreground=PALETA['texto'],
-                         bordercolor=PALETA['borda'], padding=(10, 6))
-        estilo.map('TButton', background=[('active', '#DCE7FB')])
-        estilo.configure('Primary.TButton', background=PALETA['azul'], foreground=PALETA['branco'],
-                         bordercolor=PALETA['azul'], padding=(10, 6))
-        estilo.map('Primary.TButton', background=[('active', '#0D2E9B')],
-                   foreground=[('disabled', '#DEEAFF')])
-        estilo.configure('Section.TLabel', font=('TkDefaultFont', 12, 'bold'))
+        versão = os.environ.get('REPASSES_VERSAO_LOCAL', '')
+        raiz.title(' '.join(filter(None, ('Repasses da clínica', versão))))
+        raiz.geometry('1150x760')
+        raiz.minsize(900, 660)
+        tema(raiz)
 
-        cabeçalho = tk.Frame(raiz, background=PALETA['marinho'], padx=24, pady=16)
-        cabeçalho.pack(fill='x')
-        marca = tk.Frame(cabeçalho, background=PALETA['marinho'])
-        marca.pack(side='left')
-        self.marca = tk.Label(marca, background=PALETA['branco'], borderwidth=0)
-        self.título = tk.Label(marca, text='Repasses da clínica', background=PALETA['marinho'],
-                               foreground=PALETA['branco'], font=('TkDefaultFont', 19, 'bold'))
-        self.título.pack(anchor='w', side='left')
-        ttk.Button(cabeçalho, text='Identidade da clínica', command=self.editar_perfil).pack(side='right')
+        lateral = ttk.Frame(raiz, style='Side.TFrame', padding=(18, 23))
+        lateral.pack(side='left', fill='y')
+        marca = ttk.Frame(lateral, style='Side.TFrame', width=172, height=142)
+        marca.pack(fill='x')
+        marca.pack_propagate(False)
+        self.marca = tk.Label(marca, text='P', font=('TkDefaultFont', 21, 'bold'), width=2,
+                              background=PALETA['azul'], foreground=PALETA['branco'])
+        self.marca.pack(anchor='w')
+        self.título = ttk.Label(marca, text='Repasses', style='Brand.TLabel', wraplength=170)
+        self.título.pack(anchor='w', pady=(12, 0))
+        ttk.Button(lateral, text='Identidade da clínica', command=self.editar_perfil,
+                   style='Side.TButton').pack(fill='x', anchor='w', pady=(3, 5))
+        ttk.Button(lateral, text='Fazer backup', command=self.backup,
+                   style='Side.TButton').pack(fill='x', anchor='w')
+        ttk.Label(lateral, text=versão, style='Step.TLabel').pack(side='bottom', anchor='w')
 
-        base = ttk.Frame(raiz, padding=(20, 15))
+        base = ttk.Frame(raiz, padding=(28, 24))
         base.pack(fill='both', expand=True)
         topo = ttk.Frame(base)
-        topo.pack(fill='x', pady=(0, 13))
-        self.importar = ttk.Button(topo, text='Importar PDF de repasses', command=self.importar_pdf,
-                                   style='Primary.TButton')
-        self.importar.pack(side='left')
-        ttk.Button(topo, text='Novo repasse manual', command=self.novo).pack(side='left', padx=8)
-        ttk.Button(topo, text='Fazer backup', command=self.backup).pack(side='right')
+        topo.pack(fill='x', pady=(0, 15))
+        título = ttk.Frame(topo)
+        título.pack(side='left')
+        ttk.Label(título, text='Recibos de repasse', style='Hero.TLabel').pack(anchor='w')
+        ttk.Label(título, text='Acompanhe a emissão, o envio e as assinaturas.',
+                  style='Hint.TLabel').pack(anchor='w')
+        ttk.Button(topo, text='Novo recibo', command=self.novo,
+                   style='Primary.TButton').pack(side='right', anchor='n', pady=(5, 0))
 
-        ttk.Label(base, text='Histórico de repasses', style='Section.TLabel').pack(anchor='w', pady=(0, 6))
-        lista = ttk.Frame(base)
+        filtros = ttk.Frame(base)
+        filtros.pack(fill='x', pady=(0, 9))
+        self.busca = tk.StringVar(raiz)
+        self.filtro = tk.StringVar(raiz, value='Todas as situações')
+        ttk.Label(filtros, text='Buscar médico ou período:').pack(side='left')
+        ttk.Entry(filtros, textvariable=self.busca, width=24).pack(side='left', padx=8)
+        ttk.Combobox(filtros, textvariable=self.filtro, state='readonly', width=22,
+                     values=('Todas as situações', *SITUACOES)).pack(side='right')
+        self.busca.trace_add('write', self.filtrar)
+        self.filtro.trace_add('write', self.filtrar)
+
+        lista = ttk.Frame(base, style='Card.TFrame')
         lista.pack(fill='both', expand=True)
         colunas = ('medico', 'periodo', 'valor', 'situação')
-        self.lista = ttk.Treeview(lista, columns=colunas, show='headings', selectmode='browse', height=6)
-        for chave, título, largura in zip(colunas,
-                ('Médico', 'Período', 'Valor pago', 'Situação'), (215, 210, 115, 175)):
+        self.lista = ttk.Treeview(lista, columns=colunas, show='headings', selectmode='browse', height=4)
+        for chave, título, largura, mínima in (
+            ('medico', 'Médico', 232, 120), ('periodo', 'Período', 178, 105),
+            ('valor', 'Valor pago', 108, 90), ('situação', 'Situação', 181, 145),
+        ):
             self.lista.heading(chave, text=título)
-            self.lista.column(chave, width=largura, minwidth=95,
+            self.lista.column(chave, width=largura, minwidth=mínima,
                               anchor='e' if chave == 'valor' else 'w')
         barra = ttk.Scrollbar(lista, orient='vertical', command=self.lista.yview)
         self.lista.configure(yscrollcommand=barra.set)
         barra.pack(side='right', fill='y')
         self.lista.pack(side='left', fill='both', expand=True)
         self.lista.bind('<<TreeviewSelect>>', self.atualizar_detalhe)
+        self.vazio = ttk.Label(base, style='Hint.TLabel')
+        self.vazio.pack(fill='x', pady=(5, 0))
 
-        self.detalhe = ttk.LabelFrame(base, text='Documentos e envio', padding=12)
-        self.detalhe.pack(fill='x', pady=(14, 0))
-        self.info = ttk.Label(self.detalhe)
-        self.info.grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 8))
+        self.detalhe = ttk.Frame(base, style='Card.TFrame', padding=(16, 12))
+        self.detalhe.pack(fill='x', pady=(10, 0))
         self.detalhe.columnconfigure(0, weight=1)
+        ttk.Label(self.detalhe, text='Documentos e envio', style='Section.TLabel').grid(
+            row=0, column=0, sticky='w')
+        self.info = ttk.Label(self.detalhe, style='Quiet.TLabel')
+        self.info.grid(row=1, column=0, columnspan=3, sticky='w', pady=(0, 7))
         self.linhas = {}
-        for linha, (tipo, (titulo, _)) in enumerate(DOCUMENTOS.items(), 1):
-            etiqueta = ttk.Label(self.detalhe, text=titulo)
-            etiqueta.grid(row=linha, column=0, sticky='w', pady=3)
-            salvar = ttk.Button(self.detalhe, text='Salvar cópia',
+        for linha, (tipo, (título, _)) in enumerate(DOCUMENTOS.items(), 2):
+            etiqueta = ttk.Label(self.detalhe, text=título, style='Card.TLabel')
+            etiqueta.grid(row=linha, column=0, sticky='w', pady=2)
+            salvar = ttk.Button(self.detalhe, text='Salvar cópia', style='Small.TButton',
                                 command=lambda chave=tipo: self.salvar_cópia(chave))
-            salvar.grid(row=linha, column=1, sticky='ew', padx=(8, 0), pady=3)
+            salvar.grid(row=linha, column=1, sticky='ew', padx=(8, 0), pady=2)
             anexar = None
             if tipo in ('pix', 'assinado'):
-                anexar = ttk.Button(self.detalhe, text='Anexar',
+                anexar = ttk.Button(self.detalhe, text='Anexar', style='Small.TButton',
                                     command=lambda chave=tipo: self.anexar(chave))
-                anexar.grid(row=linha, column=2, sticky='ew', padx=(8, 0), pady=3)
+                anexar.grid(row=linha, column=2, sticky='ew', padx=(8, 0), pady=2)
             self.linhas[tipo] = etiqueta, salvar, anexar
 
-        ações = ttk.Frame(self.detalhe)
-        ações.grid(row=5, column=0, columnspan=3, sticky='w', pady=(9, 0))
-        self.preparar = ttk.Button(ações, text='Preparar envio', command=self.preparar_envio)
+        ações = ttk.Frame(self.detalhe, style='Card.TFrame')
+        ações.grid(row=6, column=0, columnspan=3, sticky='w', pady=(8, 0))
+        self.preparar = ttk.Button(ações, text='Preparar envio', command=self.preparar_envio,
+                                   style='Primary.TButton')
         self.preparar.pack(side='left')
         self.marcar = ttk.Button(ações, text='Marcar como enviado', command=self.marcar_enviado)
-        self.marcar.pack(side='left', padx=8)
-        ttk.Button(ações, text='Validar no ITI', command=self.abrir_validador).pack(side='left')
-        self.aviso = ttk.Label(base, text='Os registros são armazenados neste computador.')
-        self.aviso.pack(anchor='w', pady=(10, 0))
+        self.marcar.pack(side='left', padx=6)
+        ttk.Button(ações, text='Validar assinatura', command=self.abrir_validador).pack(side='left')
+        self.aviso = ttk.Label(base, text='Histórico armazenado neste computador.', style='Hint.TLabel')
+        self.aviso.pack(anchor='w', pady=(8, 0))
         self.recarregar()
         self.aplicar_perfil()
+
+    def filtrar(self, *_):
+        self.recarregar(self.selecionado())
+
+    def novo(self):
+        AssistenteRecibo(self)
 
     def aplicar_perfil(self):
         self.perfil = self.repo.perfil()
         self.imagem_logo = None
         self.logo_recibo = None
-        self.marca.pack_forget()
+        self.marca.configure(image='', text='P', width=2, background=PALETA['azul'])
         if self.perfil.get('logo'):
             imagem = tk.PhotoImage(master=self.raiz, data=self.perfil['logo'], format='png')
             tamanho = max(imagem.width(), imagem.height())
             self.imagem_logo = imagem.subsample(max(1, (tamanho + 59) // 60))
             self.logo_recibo = logo_rgb(imagem.subsample(max(1, (tamanho + 460) // 461)))
-            self.marca.configure(image=self.imagem_logo)
-            self.marca.pack(side='left', before=self.título, padx=(0, 12))
+            self.marca.configure(image=self.imagem_logo, text='', width=0, background=PALETA['branco'])
         nome = self.perfil.get('clinica')
         self.título.configure(text='Repasses da clínica' if not nome else nome)
 
@@ -535,7 +625,7 @@ class Aplicativo:
         quadro = ttk.Frame(janela, padding=18)
         quadro.pack(fill='both', expand=True)
         dados = {}
-        for linha, (chave, título) in enumerate((CAMPOS[0], CAMPOS[1], CAMPOS[-1])):
+        for linha, (chave, título) in enumerate((DADOS_RECIBO[2], DADOS_RECIBO[3], DADOS_RECIBO[-1])):
             ttk.Label(quadro, text=título).grid(row=2*linha, column=0, sticky='w')
             variável = tk.StringVar(janela, value=self.perfil.get(chave, ''))
             dados[chave] = variável
@@ -583,93 +673,6 @@ class Aplicativo:
         ttk.Button(quadro, text='Salvar identidade', command=salvar, style='Primary.TButton').grid(
             row=8, column=0, sticky='e')
 
-    def importar_pdf(self):
-        caminho = filedialog.askopenfilename(parent=self.raiz, title='Selecione o PDF de repasses',
-                                               filetypes=[('PDF', '*.pdf')])
-        if not caminho:
-            return
-        self.importar.configure(state='disabled')
-        self.aviso.configure(text='Lendo o relatório. Na primeira importação, o leitor pode levar alguns segundos.')
-        resultado = Queue()
-
-        def ler():
-            try:
-                conteúdo, _ = ler_documento(caminho)
-                try:
-                    import pypdf
-                except ModuleNotFoundError:
-                    dependência = instalar_leitor_pdf(PASTA_DADOS / 'componentes')
-                    sys.path.append(str(dependência))
-                    import pypdf
-                documento, páginas, resumos = ler_demonstrativo(conteúdo, pypdf)
-                resultado.put((pypdf, documento, páginas, resumos))
-            except Exception as erro:
-                resultado.put(erro)
-
-        def concluir():
-            try:
-                dados = resultado.get_nowait()
-            except Empty:
-                self.raiz.after(80, concluir)
-                return
-            self.importar.configure(state='normal')
-            if isinstance(dados, Exception):
-                self.aviso.configure(text='Importação indisponível. O cadastro manual continua disponível.')
-                detalhe = str(dados) if isinstance(dados, (OSError, ValueError, BadZipFile)) else ''
-                messagebox.showerror('Não foi possível ler o PDF',
-                                     detalhe or 'Confira se o PDF está completo e tente novamente.',
-                                     parent=self.raiz)
-                return
-            self.aviso.configure(text='Selecione o demonstrativo individual para registrar o Pix.')
-            self.selecionar_página(*dados)
-
-        Thread(target=ler, daemon=True).start()
-        self.raiz.after(80, concluir)
-
-    def selecionar_página(self, leitor, documento, páginas, resumos):
-        janela = self.janela('Demonstrativos do relatório')
-        quadro = ttk.Frame(janela, padding=17)
-        quadro.pack(fill='both', expand=True)
-        nota = f'{len(páginas)} demonstrativo(s) individual(is)'
-        if resumos:
-            nota += f' · {resumos} página(s) de resumo fora do envio'
-        ttk.Label(quadro, text=nota).pack(anchor='w', pady=(0, 8))
-        área = ttk.Frame(quadro)
-        área.pack(fill='both', expand=True)
-        tabela = ttk.Treeview(área, columns=('nome', 'periodo', 'total', 'página'),
-                              show='headings', height=min(12, len(páginas)), selectmode='browse')
-        for coluna, título, largura in (('nome', 'Nome no relatório', 235),
-                ('periodo', 'Período', 192), ('total', 'Total no relatório', 142),
-                ('página', 'Pág.', 55)):
-            tabela.heading(coluna, text=título)
-            tabela.column(coluna, width=largura, minwidth=50)
-        barra = ttk.Scrollbar(área, orient='vertical', command=tabela.yview)
-        tabela.configure(yscrollcommand=barra.set)
-        barra.pack(side='right', fill='y')
-        tabela.pack(side='left', fill='both', expand=True)
-        for índice, linha in enumerate(páginas):
-            tabela.insert('', 'end', iid=str(índice), values=linha)
-
-        def abrir():
-            seleção = tabela.selection()
-            if not seleção:
-                return
-            nome, período, total, página = páginas[int(seleção[0])]
-            try:
-                conteúdo = extrair_página(documento, página, leitor)
-            except Exception:
-                messagebox.showerror('Falha ao separar a página',
-                                     'Use o demonstrativo individual pelo cadastro manual.', parent=janela)
-                return
-            janela.grab_release()
-            if self.novo((nome, período, total, página, conteúdo), janela):
-                janela.grab_set()
-
-        ttk.Label(quadro, text='Confira o nome e confirme o pagamento antes de emitir o recibo.',
-                  wraplength=620).pack(anchor='w', pady=(9, 4))
-        ttk.Button(quadro, text='Registrar repasse desta página', command=abrir,
-                   style='Primary.TButton').pack(anchor='e')
-
     def selecionado(self):
         seleção = self.lista.selection()
         return seleção[0] if seleção else None
@@ -677,23 +680,31 @@ class Aplicativo:
     def recarregar(self, codigo=None):
         for item in self.lista.get_children():
             self.lista.delete(item)
+        consulta = self.busca.get().strip().casefold()
+        filtro = self.filtro.get()
         for repasse in self.repo.listar():
+            situação = linha_status(repasse)
+            índice = f"{repasse['medico']} {repasse['periodo']} {repasse['id']}".casefold()
+            if consulta not in índice or (filtro != 'Todas as situações' and situação != filtro):
+                continue
             self.lista.insert('', 'end', iid=repasse['id'], values=(
-                repasse['medico'], repasse['periodo'], brl(repasse['centavos']), linha_status(repasse)
+                repasse['medico'], repasse['periodo'], brl(repasse['centavos']), situação
             ))
-        if codigo:
+        if codigo and self.lista.exists(codigo):
             self.lista.selection_set(codigo)
             self.lista.see(codigo)
+        self.vazio.configure(text='' if self.lista.get_children() else 'Nenhum recibo nesta visualização.')
         self.atualizar_detalhe()
 
     def atualizar_detalhe(self, _evento=None):
         codigo = self.selecionado()
         registro = self.repo.repasse(codigo) if codigo else None
         arquivos = self.repo.arquivos(codigo) if registro else {}
-        if registro:
-            self.info.configure(text=f"Repasse {codigo}   |   Pix em {data_br(registro['data'])}")
-        else:
-            self.info.configure(text='Selecione um repasse para ver seus documentos.')
+        if not registro:
+            self.detalhe.pack_forget()
+            return
+        self.detalhe.pack(fill='x', pady=(10, 0), before=self.aviso)
+        self.info.configure(text=f"{codigo}   ·   {registro['forma']} em {data_br(registro['data'])}")
         for tipo, (etiqueta, salvar, anexar) in self.linhas.items():
             presente = tipo in arquivos
             situação = ' · arquivado' if presente else ' · pendente' if registro else ''
@@ -712,93 +723,6 @@ class Aplicativo:
         janela.transient(self.raiz)
         janela.grab_set()
         return janela
-
-    def novo(self, importado=None, anterior_janela=None):
-        janela = self.janela('Novo repasse')
-        if anterior_janela:
-            janela.transient(anterior_janela)
-        quadro = ttk.Frame(janela, padding=20)
-        quadro.pack(fill='both', expand=True)
-        quadro.columnconfigure((0, 1), weight=1)
-        anteriores = self.repo.listar()
-        anterior = anteriores[0] if anteriores else {}
-        entradas = {}
-        for índice, (chave, título) in enumerate(CAMPOS):
-            linha, coluna = divmod(índice, 2)
-            ttk.Label(quadro, text=título).grid(row=2*linha, column=coluna, sticky='w', padx=5)
-            inicial = self.perfil.get(chave, '')
-            if chave in ('clinica', 'cnpj', 'cidade') and not inicial and anteriores:
-                inicial = anterior[chave]
-            if importado and chave in ('medico', 'periodo'):
-                inicial = importado[0] if chave == 'medico' else importado[1]
-            if chave == 'data':
-                inicial = date.today().strftime('%d/%m/%Y')
-            variável = tk.StringVar(janela, value=inicial)
-            entradas[chave] = variável
-            campo = ttk.Entry(quadro, textvariable=variável, width=32)
-            campo.grid(row=2*linha+1, column=coluna, sticky='ew', padx=5, pady=(2, 8))
-            if índice == 0:
-                campo.focus_set()
-        ttk.Label(quadro, text='Identificador do Pix (opcional)').grid(row=8, column=0, sticky='w', padx=5)
-        entradas['referencia_pix'] = tk.StringVar(janela)
-        ttk.Entry(quadro, textvariable=entradas['referencia_pix']).grid(
-            row=9, column=0, columnspan=2, sticky='ew', padx=5, pady=(2, 8))
-
-        anexos = {'demonstrativo': importado[4]} if importado else {}
-
-        def escolher(tipo, descrição):
-            formatos = [('PDF', '*.pdf')] if tipo == 'demonstrativo' else [
-                ('Comprovantes', ('*.pdf', '*.jpg', '*.jpeg', '*.png'))]
-            arquivo = filedialog.askopenfilename(parent=janela, title=descrição, filetypes=formatos)
-            if arquivo:
-                anexos[tipo] = arquivo
-                textos[tipo].set(f'{descrição}: {Path(arquivo).name}')
-
-        textos = {}
-        for linha, tipo, descrição in ((10, 'demonstrativo', 'Demonstrativo do sistema'),
-                                      (11, 'pix', 'Comprovante Pix (opcional)')):
-            textos[tipo] = tk.StringVar(janela, value=descrição)
-            ttk.Label(quadro, textvariable=textos[tipo], wraplength=375).grid(
-                row=linha, column=0, sticky='w', padx=5, pady=5)
-            if importado and tipo == 'demonstrativo':
-                textos[tipo].set(f'Demonstrativo individual: página {importado[3]}')
-            else:
-                ttk.Button(quadro, text='Escolher arquivo',
-                           command=lambda chave=tipo, rótulo=descrição: escolher(chave, rótulo)).grid(
-                    row=linha, column=1, sticky='e', padx=5, pady=5)
-        orientação = 'Informe o valor do Pix efetivamente pago.'
-        if importado:
-            orientação = f'Total no relatório: {importado[2]}. {orientação}'
-        ttk.Label(quadro, text=orientação, wraplength=500).grid(
-            row=12, columnspan=2, sticky='w', padx=5, pady=(8, 0))
-
-        def salvar():
-            try:
-                if 'demonstrativo' not in anexos:
-                    raise ValueError('Escolha o PDF do demonstrativo exportado do sistema.')
-                dados = {chave: variável.get() for chave, variável in entradas.items()}
-                if not importado and not messagebox.askyesno(
-                        'Conferir demonstrativo', 'O PDF anexado contém apenas o demonstrativo deste médico?',
-                        parent=janela):
-                    return
-                if importado and dados['medico'].strip() != importado[0] and not messagebox.askyesno(
-                        'Conferir destinatário',
-                        'O nome informado difere do relatório. Confirma que esta página pertence ao médico?',
-                        parent=janela):
-                    return
-                codigo = self.repo.cadastrar(dados, anexos['demonstrativo'], anexos.get('pix'), self.logo_recibo)
-            except (OSError, ValueError, sqlite3.Error) as erro:
-                messagebox.showerror('Não foi possível registrar', str(erro), parent=janela)
-                return
-            janela.destroy()
-            self.recarregar(codigo)
-            self.aviso.configure(text='Repasse registrado. Prepare o envio dos dois PDFs.')
-
-        ttk.Button(quadro, text='Registrar repasse', command=salvar, style='Primary.TButton').grid(
-            row=13, column=1, sticky='e', padx=5, pady=(12, 0))
-        if anterior_janela:
-            janela.wait_window()
-            return anterior_janela.winfo_exists()
 
     def preparar_envio(self):
         codigo = self.selecionado()
@@ -872,7 +796,7 @@ class Aplicativo:
             self.repo.anexar(codigo, tipo, arquivo)
             self.recarregar(codigo)
             self.aviso.configure(text='Recibo arquivado. Confira a assinatura no ITI.' if tipo == 'assinado'
-                                 else 'Comprovante de Pix arquivado.')
+                                 else 'Comprovante do pagamento arquivado.')
         except (OSError, ValueError, sqlite3.Error) as erro:
             messagebox.showerror('Falha ao anexar o documento', str(erro), parent=self.raiz)
 
@@ -892,6 +816,337 @@ class Aplicativo:
     def abrir_validador():
         import webbrowser
         webbrowser.open(VALIDAR)
+
+
+class AssistenteRecibo:
+    def __init__(self, app):
+        self.app = app
+        self.janela = app.janela('Novo recibo de repasse')
+        self.janela.geometry('1000x710')
+        self.janela.minsize(800, 620)
+        self.janela.configure(background=PALETA['fundo'])
+        self.janela.protocol('WM_DELETE_WINDOW', self.cancelar)
+        self.janela.bind('<Escape>', lambda _: self.cancelar())
+        self.etapa = 0
+        self.origem = ''
+        self.demonstrativo = None
+        self.comprovante = None
+        self.indice = None
+        self.opções = []
+        self.resumos = 0
+        self.arquivo = None
+        self.escolha = None
+        self.página = None
+        self.ocupado = False
+        self.manual = False
+        anteriores = app.repo.listar()
+        último = dict(anteriores[0]) if anteriores else {}
+        self.entradas = {
+            chave: tk.StringVar(self.janela, value=app.perfil.get(chave) or último.get(chave, '')
+                                if chave in ('clinica', 'cnpj', 'cidade') else '')
+            for chave, _ in DADOS_RECIBO
+        }
+        self.entradas.update(
+            valor=tk.StringVar(self.janela),
+            forma=tk.StringVar(self.janela, value='Pix'),
+            data=tk.StringVar(self.janela, value=date.today().strftime('%d/%m/%Y')),
+            referencia_pix=tk.StringVar(self.janela),
+        )
+
+        self.rail = ttk.Frame(self.janela, style='Side.TFrame', padding=(22, 24))
+        self.rail.pack(side='left', fill='y')
+        if app.imagem_logo:
+            tk.Label(self.rail, image=app.imagem_logo, background=PALETA['branco'],
+                     borderwidth=0).pack(anchor='w', pady=(0, 14))
+        ttk.Label(self.rail, text='Novo recibo', style='Brand.TLabel').pack(anchor='w', pady=(0, 24))
+        self.passos = [ttk.Label(self.rail, width=21, style='Step.TLabel') for _ in ETAPAS]
+        for item in self.passos:
+            item.pack(fill='x', pady=8)
+
+        trabalho = ttk.Frame(self.janela, padding=(24, 18))
+        trabalho.pack(side='left', fill='both', expand=True)
+        rodapé = ttk.Frame(trabalho)
+        rodapé.pack(side='bottom', fill='x', pady=(12, 0))
+        self.voltar = ttk.Button(rodapé, text='Voltar', command=self.retroceder)
+        self.voltar.pack(side='left')
+        ttk.Button(rodapé, text='Cancelar', command=self.cancelar).pack(side='left', padx=8)
+        self.avançar = ttk.Button(rodapé, text='Continuar', style='Primary.TButton', command=self.seguir)
+        self.avançar.pack(side='right')
+        self.cartão = ttk.Frame(trabalho, padding=(20, 15), style='Card.TFrame')
+        self.cartão.pack(fill='both', expand=True)
+        self.mostrar()
+
+    def cancelar(self):
+        alterado = self.etapa > 0 or self.origem or self.ocupado
+        if not alterado or messagebox.askyesno(
+                'Cancelar recibo', 'Descartar este preenchimento?', parent=self.janela):
+            self.janela.destroy()
+
+    def mostrar(self):
+        for filho in self.cartão.winfo_children():
+            filho.destroy()
+        for índice, (nome, passo) in enumerate(zip(ETAPAS, self.passos)):
+            passo.configure(text=f'{índice + 1:02d}   {nome}',
+                            style='ActiveStep.TLabel' if índice == self.etapa else 'Step.TLabel')
+        self.voltar.configure(state='normal' if self.etapa > 0 else 'disabled')
+        self.avançar.configure(state='normal', text=('Emitir recibo' if self.etapa == 3 else
+                                                     'Revisar recibo' if self.etapa == 2 else 'Continuar'))
+        títulos = ('Importe o demonstrativo', 'Confira os dados do recibo',
+                   'Registre o pagamento', 'Revise antes de emitir')
+        ttk.Label(self.cartão, text=títulos[self.etapa], style='Section.TLabel').pack(anchor='w')
+        self.erro = ttk.Label(self.cartão, style='Error.TLabel', wraplength=480)
+        self.erro.pack(side='bottom', fill='x', pady=(6, 0))
+        (self.tela_relatorio, self.tela_dados, self.tela_pagamento, self.tela_revisao)[self.etapa]()
+
+    def dica(self, texto):
+        ttk.Label(self.cartão, text=texto, style='Quiet.TLabel', wraplength=485).pack(
+            anchor='w', pady=(4, 11))
+
+    def tela_relatorio(self):
+        self.dica('Importe o PDF do sistema e selecione o demonstrativo do médico.')
+        trocar = ttk.Frame(self.cartão, style='Card.TFrame')
+        trocar.pack(fill='x', pady=(0, 8))
+        ttk.Button(trocar, text='Importar relatório PDF', style='Primary.TButton',
+                   command=lambda: self.importar(False)).pack(side='left')
+        ttk.Button(trocar, text='Usar PDF individual', command=lambda: self.importar(True)).pack(
+            side='left', padx=7)
+        if self.ocupado:
+            for filho in trocar.winfo_children():
+                filho.configure(state='disabled')
+            self.dica('Lendo o relatório…')
+        elif self.manual:
+            self.dica(f'{Path(self.origem).name}\nOs dados serão preenchidos na próxima etapa.')
+        elif self.opções:
+            extras = f' · {self.resumos} página(s) de resumo fora do envio' if self.resumos else ''
+            self.dica(f'{len(self.opções)} demonstrativo(s) reconhecido(s){extras}')
+            área = ttk.Frame(self.cartão, style='Card.TFrame')
+            área.pack(fill='both', expand=True)
+            tabela = ttk.Treeview(área, columns=('nome', 'periodo', 'total', 'pagina'),
+                                  show='headings', height=6, selectmode='browse')
+            for chave, título, largura in (
+                ('nome', 'Nome no relatório', 165), ('periodo', 'Período', 172),
+                ('total', 'Total', 92), ('pagina', 'Pág.', 42),
+            ):
+                tabela.heading(chave, text=título)
+                tabela.column(chave, width=largura, minwidth=35)
+            barra = ttk.Scrollbar(área, orient='vertical', command=tabela.yview)
+            tabela.configure(yscrollcommand=barra.set)
+            barra.pack(side='right', fill='y')
+            tabela.pack(side='left', fill='both', expand=True)
+            for índice, linha in enumerate(self.opções):
+                tabela.insert('', 'end', iid=str(índice), values=linha)
+
+            def seleção(_):
+                selecionados = tabela.selection()
+                self.indice = int(selecionados[0]) if selecionados else None
+                self.avançar.configure(state='normal' if selecionados else 'disabled')
+
+            if self.indice is not None:
+                tabela.selection_set(str(self.indice))
+                tabela.see(str(self.indice))
+            tabela.bind('<<TreeviewSelect>>', seleção)
+        else:
+            self.dica('O relatório pode conter vários médicos. A seleção define a única página que entra no envio.')
+        self.avançar.configure(state='normal' if self.manual or self.indice is not None else 'disabled')
+
+    def importar(self, manual):
+        caminho = filedialog.askopenfilename(parent=self.janela, title='Escolher demonstrativo',
+                                               filetypes=[('PDF', '*.pdf')])
+        if not caminho:
+            return
+        if manual:
+            try:
+                conteúdo, _ = ler_documento(caminho)
+            except (OSError, ValueError) as erro:
+                self.erro.configure(text=str(erro))
+                return
+            if not messagebox.askyesno('Conferir demonstrativo',
+                    'O PDF selecionado contém apenas o demonstrativo do médico deste recibo?',
+                    parent=self.janela):
+                return
+            self.limpar_dados_individuais()
+            self.manual, self.origem, self.arquivo = True, caminho, conteúdo
+            self.indice = self.escolha = self.página = None
+            self.opções = []
+            self.mostrar()
+            return
+        fila = Queue()
+        self.ocupado = True
+        self.mostrar()
+        self.avançar.configure(state='disabled')
+
+        def ler():
+            try:
+                conteúdo, _ = ler_documento(caminho)
+                try:
+                    import pypdf
+                except ModuleNotFoundError:
+                    sys.path.append(str(instalar_leitor_pdf(PASTA_DADOS / 'componentes')))
+                    import pypdf
+                documento, páginas, resumos = ler_demonstrativo(conteúdo, pypdf)
+                fila.put((pypdf, documento, páginas, resumos))
+            except Exception as erro:
+                fila.put(erro)
+
+        def concluir():
+            if not self.janela.winfo_exists():
+                return
+            try:
+                resultado = fila.get_nowait()
+            except Empty:
+                self.janela.after(80, concluir)
+                return
+            self.ocupado = False
+            if isinstance(resultado, Exception):
+                self.mostrar()
+                detalhe = str(resultado) if isinstance(resultado, (ValueError, OSError, BadZipFile)) else ''
+                self.erro.configure(text=detalhe or 'Não foi possível ler o relatório. Use um PDF individual.')
+                return
+            self.leitor, self.arquivo, self.opções, self.resumos = resultado
+            self.indice = 0 if len(self.opções) == 1 else None
+            self.escolha = self.página = None
+            self.manual, self.origem = False, caminho
+            self.mostrar()
+
+        Thread(target=ler, daemon=True).start()
+        self.janela.after(80, concluir)
+
+    def formulário(self, campos):
+        grade = ttk.Frame(self.cartão, style='Card.TFrame')
+        grade.pack(fill='x', pady=(4, 4))
+        for coluna in range(2):
+            grade.columnconfigure(coluna, weight=1, uniform='campo')
+        primeiro = None
+        for índice, (chave, legenda) in enumerate(campos):
+            linha, coluna = divmod(índice, 2)
+            ttk.Label(grade, text=legenda, style='Card.TLabel').grid(
+                row=2*linha, column=coluna, sticky='w', padx=5)
+            if chave == 'forma':
+                controle = ttk.Combobox(grade, textvariable=self.entradas[chave], state='readonly',
+                                        values=FORMAS, width=18)
+            else:
+                controle = ttk.Entry(grade, textvariable=self.entradas[chave], width=18)
+            controle.grid(row=2*linha+1, column=coluna, sticky='ew', padx=5, pady=(4, 13))
+            if primeiro is None:
+                primeiro = controle
+        if primeiro:
+            primeiro.focus_set()
+
+    def tela_dados(self):
+        if self.página:
+            self.dica(f'Página {self.página[3]} · Dados iniciais preenchidos pelo relatório.')
+        else:
+            self.dica('Preencha os dados que devem constar no recibo.')
+        self.formulário(DADOS_RECIBO)
+
+    def tela_pagamento(self):
+        if self.página:
+            self.dica(f'Total registrado no relatório: {self.página[2]}')
+        self.dica('Informe o valor efetivamente pago ao médico.')
+        self.formulário((('valor', 'Valor pago (R$)'), ('forma', 'Forma de pagamento'),
+                        ('data', 'Data (DD/MM/AAAA)'), ('referencia_pix', 'Referência (opcional)')))
+        anexo = ttk.Frame(self.cartão, style='Card.TFrame')
+        anexo.pack(fill='x', pady=(8, 0))
+        nome = ttk.Label(anexo, text=Path(self.comprovante).name if self.comprovante else
+                         'Comprovante interno (opcional)', style='Quiet.TLabel')
+        nome.pack(side='left')
+
+        def anexar():
+            caminho = filedialog.askopenfilename(parent=self.janela, title='Escolher comprovante',
+                                        filetypes=[('Comprovantes', ('*.pdf', '*.jpg', '*.jpeg', '*.png'))])
+            if caminho:
+                try:
+                    ler_documento(caminho, True)
+                    self.comprovante = caminho
+                    nome.configure(text=Path(caminho).name)
+                    self.erro.configure(text='')
+                except (OSError, ValueError) as erro:
+                    self.erro.configure(text=str(erro))
+
+        ttk.Button(anexo, text='Escolher arquivo', command=anexar).pack(side='right')
+        if self.comprovante:
+            ttk.Button(anexo, text='Remover', command=self.remover_comprovante).pack(side='right', padx=5)
+
+    def remover_comprovante(self):
+        self.comprovante = None
+        self.mostrar()
+
+    def limpar_dados_individuais(self):
+        for chave in ('medico', 'cpf', 'periodo', 'valor', 'referencia_pix'):
+            self.entradas[chave].set('')
+        self.entradas['forma'].set('Pix')
+        self.entradas['data'].set(date.today().strftime('%d/%m/%Y'))
+        self.comprovante = None
+
+    def tela_revisao(self):
+        recibo = self.dados_validados
+        self.dica('Confira as informações que irão no PDF para assinatura.')
+        ttk.Label(self.cartão, text=brl(recibo['centavos']), style='Total.TLabel').pack(anchor='w')
+        self.dica(f"{recibo['forma']} · {data_br(recibo['data'])}")
+        ttk.Separator(self.cartão).pack(fill='x', pady=(0, 5))
+        marco = ttk.Frame(self.cartão, style='Card.TFrame')
+        marco.pack(fill='x')
+        linhas = [('Médico', recibo['medico'] + '  ·  CPF ' + recibo['cpf']),
+                  ('Clínica', recibo['clinica'] + '  ·  CNPJ ' + recibo['cnpj']),
+                  ('Período', recibo['periodo']), ('Local', recibo['cidade'])]
+        if self.página:
+            linhas.append(('Total no relatório', self.página[2]))
+        if recibo['referencia_pix']:
+            linhas.append(('Referência', recibo['referencia_pix']))
+        for linha, (rótulo, valor) in enumerate(linhas):
+            ttk.Label(marco, text=rótulo, style='Quiet.TLabel').grid(row=linha, column=0, sticky='nw', pady=4)
+            ttk.Label(marco, text=valor, style='Card.TLabel', wraplength=420).grid(
+                row=linha, column=1, sticky='w', padx=14, pady=4)
+        self.dica('Anexos para o médico: demonstrativo individual e recibo para assinar no Gov.br.')
+
+    def retroceder(self):
+        self.etapa -= 1
+        self.mostrar()
+
+    def seguir(self):
+        dados = {chave: variável.get() for chave, variável in self.entradas.items()}
+        try:
+            if self.etapa == 0:
+                if self.manual:
+                    self.demonstrativo = self.arquivo
+                elif self.indice is not None:
+                    nova = self.opções[self.indice]
+                    if self.indice != self.escolha:
+                        try:
+                            página = extrair_página(self.arquivo, nova[3], self.leitor)
+                        except Exception as erro:
+                            raise ValueError('Não foi possível separar esta página. Confira o PDF individual.') from erro
+                        self.limpar_dados_individuais()
+                        self.entradas['medico'].set(nova[0])
+                        self.entradas['periodo'].set(nova[1])
+                        self.demonstrativo, self.página, self.escolha = página, nova, self.indice
+                else:
+                    return
+            elif self.etapa == 1:
+                validar_identidade(dados)
+                if self.página and dados['medico'].strip() != self.página[0] and not messagebox.askyesno(
+                        'Conferir destinatário', 'Confirma que a página selecionada pertence ao médico informado?',
+                        parent=self.janela):
+                    return
+            elif self.etapa == 2:
+                self.dados_validados = validar(dados)
+            else:
+                self.avançar.configure(state='disabled')
+                total = self.página[2] if self.página else ''
+                codigo = self.app.repo.cadastrar(
+                    dados, self.demonstrativo, self.comprovante, self.app.logo_recibo, total_relatorio=total)
+                self.janela.destroy()
+                self.app.busca.set('')
+                self.app.filtro.set('Todas as situações')
+                self.app.recarregar(codigo)
+                self.app.aviso.configure(text='Recibo emitido. Prepare o envio ao médico no histórico.')
+                return
+        except (OSError, ValueError, sqlite3.Error) as erro:
+            self.erro.configure(text=str(erro))
+            self.avançar.configure(state='normal')
+            return
+        self.etapa += 1
+        self.mostrar()
 
 
 def main():

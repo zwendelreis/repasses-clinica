@@ -23,23 +23,19 @@ guardada no banco local, junto com o histórico.
 
 Fluxo de trabalho
 
-1. Exporte o demonstrativo do período do sistema da clínica e confirme o Pix.
-2. Clique em Importar PDF de repasses para reconhecer relatórios compatíveis.
-   O aplicativo sugere o nome, o período e exibe o total do demonstrativo,
-   separando apenas a página escolhida para envio. O resumo geral fica fora.
-   Confira o destinatário, informe o valor e a data do Pix já pago e registre.
-   Para outros layouts, use Novo repasse manual com o PDF individual.
-   Você pode anexar o comprovante do Pix agora ou mais tarde.
-3. Selecione o repasse e clique em Preparar envio. Salve os arquivos em uma
-   pasta e copie o assunto e a mensagem. No e-mail da clínica, anexe apenas
-   demonstrativo.pdf e recibo-para-assinar.pdf. A mensagem já traz o link do
-   Gov.br. Revise o destinatário e o conteúdo do demonstrativo antes de enviar.
-4. Depois de enviar o e-mail, use Marcar como enviado.
-5. O médico confere o demonstrativo e usa o Gov.br (conta prata ou ouro) para
-   assinar apenas o recibo. Depois, responde ao e-mail com o PDF assinado.
-6. Selecione o repasse e anexe a resposta em Recibo assinado. Compare os dados
-   do PDF com o repasse e use Validar no ITI para verificar a assinatura.
-   O status Recibo arquivado indica que um arquivo foi anexado.
+1. Exporte o demonstrativo do período do sistema da clínica.
+2. Abra Novo recibo. Na etapa Relatório, importe o PDF e selecione o
+   demonstrativo do médico. Para um PDF de outro formato, use PDF individual.
+   O resumo do lote fica fora do envio.
+3. Em Dados do recibo, confira o nome, o período e os dados de identificação.
+   Em Pagamento, informe o valor efetivamente pago, a forma e a data.
+   A referência e o comprovante interno são opcionais.
+4. Em Revisão, confira os dados e clique em Emitir recibo. No histórico,
+   selecione o recibo e clique em Preparar envio. Salve os arquivos e copie
+   a mensagem. No e-mail da clínica, anexe o demonstrativo individual e
+   o recibo para assinatura. Depois, use Marcar como enviado.
+5. O médico assina o recibo pelo Gov.br e responde ao e-mail com o PDF.
+   Anexe a resposta ao registro. Use Validar assinatura para abrir o ITI.
 
 Cada arquivo pode ter até 20 MB. O valor quitado é confirmado pela clínica
 com base no Pix efetuado. O Pix continua sendo feito no banco da clínica,
