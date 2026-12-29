@@ -5,9 +5,12 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import os
+import json
 import re
 import sqlite3
+from shutil import copyfileobj
 import sys
+import time
 from threading import Thread
 from typing import NamedTuple
 from queue import Empty, Queue
@@ -374,6 +377,8 @@ class Repositorio:
         caminho.parent.mkdir(parents=True, exist_ok=True)
         if os.name != 'nt':
             caminho.parent.chmod(0o700)
+        self.caminho = caminho
+        self.ao_salvar = lambda: None
         self.db = sqlite3.connect(caminho)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA foreign_keys = ON')
@@ -388,6 +393,13 @@ class Repositorio:
             );
             CREATE TABLE IF NOT EXISTS perfil (
                 chave TEXT PRIMARY KEY, valor BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS estado_backup (
+                id INTEGER PRIMARY KEY CHECK(id=1), origem TEXT NOT NULL, revisão TEXT NOT NULL
+            );
+            INSERT OR IGNORE INTO estado_backup VALUES (1, lower(hex(randomblob(16))), lower(hex(randomblob(16))));
+            CREATE TABLE IF NOT EXISTS rascunho (
+                id INTEGER PRIMARY KEY CHECK(id=1), dados TEXT NOT NULL, demonstrativo BLOB NOT NULL, comprovante BLOB
             );
             CREATE TABLE IF NOT EXISTS documento (
                 repasse TEXT REFERENCES repasse(id), tipo TEXT NOT NULL,
@@ -406,6 +418,40 @@ class Repositorio:
             if 'total_medico_relatorio' not in colunas:
                 self.db.execute("ALTER TABLE repasse ADD COLUMN total_medico_relatorio TEXT NOT NULL DEFAULT ''")
 
+            for tabela in ('repasse', 'perfil', 'documento', 'rascunho'):
+                for operação in ('INSERT', 'UPDATE', 'DELETE'):
+                    self.db.execute(
+                        f"CREATE TRIGGER IF NOT EXISTS backup_{tabela}_{operação} "
+                        f"AFTER {operação} ON {tabela} BEGIN "
+                        "UPDATE estado_backup SET revisão=lower(hex(randomblob(16))) WHERE id=1; END"
+                    )
+
+    def tem_rascunho(self):
+        return bool(self.db.execute('SELECT 1 FROM rascunho WHERE id=1').fetchone())
+
+    def rascunho(self):
+        item = self.db.execute('SELECT dados, demonstrativo, comprovante FROM rascunho WHERE id=1').fetchone()
+        if item is not None:
+            return json.loads(item['dados']), item['demonstrativo'], item['comprovante']
+
+    def salvar_rascunho(self, dados, anexos=None):
+        conteúdo = json.dumps(dados, ensure_ascii=False)
+        with self.db:
+            if anexos is None:
+                self.db.execute('UPDATE rascunho SET dados=? WHERE id=1 AND dados<>?', (conteúdo, conteúdo))
+            else:
+                self.db.execute(
+                    'INSERT INTO rascunho VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET '
+                    'dados=excluded.dados, demonstrativo=excluded.demonstrativo, comprovante=excluded.comprovante',
+                    (conteúdo, *anexos),
+                )
+        self.ao_salvar()
+
+    def descartar_rascunho(self):
+        with self.db:
+            self.db.execute('DELETE FROM rascunho WHERE id=1')
+        self.ao_salvar()
+
     def perfil(self):
         return dict(self.db.execute('SELECT chave, valor FROM perfil'))
 
@@ -415,8 +461,9 @@ class Repositorio:
                 'INSERT INTO perfil(chave, valor) VALUES (?, ?) '
                 'ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor', valores.items()
             )
+        self.ao_salvar()
 
-    def cadastrar(self, dados, demonstrativo, comprovante, logo=None, *, total_relatorio='', total_medico_relatorio=''):
+    def cadastrar(self, dados, demonstrativo, comprovante, logo=None, *, total_relatorio='', total_medico_relatorio='', concluir_rascunho=False):
         dados = validar(dados)
         codigo = uuid4().hex[:12].upper()
         if isinstance(demonstrativo, bytes):
@@ -426,7 +473,10 @@ class Repositorio:
         else:
             demonstrativo, _ = ler_documento(demonstrativo)
         recibo = gerar_recibo(dados, codigo, logo)
-        pix = ler_documento(comprovante, True) if comprovante else None
+        if isinstance(comprovante, bytes):
+            pix = comprovante, tipo_documento(comprovante, True)
+        else:
+            pix = ler_documento(comprovante, True) if comprovante else None
         dados.update(id=codigo, criado=datetime.now().isoformat(timespec='seconds'),
                      total_relatorio=total_relatorio, total_medico_relatorio=total_medico_relatorio)
         colunas = ', '.join(dados)
@@ -437,6 +487,9 @@ class Repositorio:
             self._guardar(codigo, 'recibo', 'recibo-para-assinar.pdf', recibo)
             if pix:
                 self._guardar(codigo, 'pix', 'comprovante' + pix[1], pix[0])
+            if concluir_rascunho:
+                self.db.execute('DELETE FROM rascunho WHERE id=1')
+        self.ao_salvar()
         return codigo
 
     def _guardar(self, codigo, tipo, nome, conteudo):
@@ -454,6 +507,7 @@ class Repositorio:
         nome = 'comprovante' + extensão if tipo == 'pix' else 'recibo-assinado.pdf'
         with self.db:
             self._guardar(codigo, tipo, nome, conteudo)
+        self.ao_salvar()
 
     def listar(self):
         return self.db.execute('''
@@ -475,6 +529,7 @@ class Repositorio:
         with self.db:
             self.db.execute('UPDATE repasse SET enviado=? WHERE id=? AND enviado IS NULL',
                             (datetime.now().isoformat(timespec='minutes'), codigo))
+        self.ao_salvar()
 
     def exportar_envio(self, codigo, destino, método='Gov.br'):
         pasta = Path(destino) / ('Envio-' + codigo + '-' + uuid4().hex[:6])
@@ -499,6 +554,105 @@ class Repositorio:
         except Exception:
             Path(destino).unlink(missing_ok=True)
             raise
+
+
+class CopiasAutomaticas:
+    """Cópias locais verificadas e replicação para um destino escolhido."""
+
+    def __init__(self, banco):
+        self.banco = banco
+        self.pasta = banco.parent / 'Backups'
+        self.configuração = banco.parent / 'backup-destino.txt'
+
+    def destino(self):
+        try:
+            caminho = self.configuração.read_text(encoding='utf-8').strip()
+        except FileNotFoundError:
+            return None
+        return Path(caminho) if caminho else None
+
+    def configurar(self, destino):
+        with TemporaryDirectory(dir=self.banco.parent) as temporária:
+            arquivo = Path(temporária) / 'backup-destino.txt'
+            arquivo.write_text(str(destino.resolve()) if destino else '', encoding='utf-8')
+            arquivo.replace(self.configuração)
+
+    @staticmethod
+    def cópias(pasta, origem):
+        formato = re.compile(
+            rf'repasses-auto-{origem}-(\d{{8}}-\d{{12}}[a-f0-9]{{6}})-([a-f0-9]{{32}})\.sqlite3'
+        )
+        return sorted(
+            (arquivo for arquivo in pasta.glob(f'repasses-auto-{origem}-*.sqlite3')
+             if formato.fullmatch(arquivo.name) and arquivo.is_file()),
+            reverse=True,
+        )
+
+    @staticmethod
+    def manter_última_do_dia(cópias, atual):
+        prefixo_dia = atual.name.split('-', 4)[:4]
+        do_dia = [p for p in cópias if p.name.split('-', 4)[:4] == prefixo_dia]
+        for anterior in do_dia[1:]:
+            try:
+                anterior.unlink(missing_ok=True)
+            except OSError:
+                # A cópia nova continua disponível se uma anterior estiver em uso.
+                pass
+
+    def criar_local(self, forçar=False):
+        self.pasta.mkdir(mode=0o700, exist_ok=True)
+        with closing(sqlite3.connect(self.banco.resolve().as_uri() + '?mode=ro', uri=True)) as fonte:
+            origem, revisão = fonte.execute('SELECT origem, revisão FROM estado_backup').fetchone()
+            anteriores = self.cópias(self.pasta, origem)
+            data = datetime.now()
+            if not forçar and anteriores and anteriores[0].name.endswith(f'-{revisão}.sqlite3'):
+                return origem, anteriores[0]
+            with TemporaryDirectory(prefix='.copia-', dir=self.pasta) as temporária:
+                parcial = Path(temporária) / 'backup.sqlite3'
+                with closing(sqlite3.connect(parcial)) as réplica:
+                    fonte.backup(réplica, pages=256)
+                    if réplica.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                        raise OSError('A cópia não passou na verificação do banco de dados.')
+                    origem_copiada, revisão_copiada = réplica.execute(
+                        'SELECT origem, revisão FROM estado_backup'
+                    ).fetchone()
+                    if origem_copiada != origem:
+                        raise OSError('A origem da cópia foi alterada. Tente novamente.')
+                if os.name != 'nt':
+                    parcial.chmod(0o600)
+                instante = data.strftime('%Y%m%d-%H%M%S%f') + uuid4().hex[:6]
+                cópia = self.pasta / f'repasses-auto-{origem}-{instante}-{revisão_copiada}.sqlite3'
+                parcial.replace(cópia)
+        self.manter_última_do_dia(self.cópias(self.pasta, origem), cópia)
+        return origem, cópia
+
+    def replicar(self, destino, origem, local):
+        if not destino.is_dir():
+            raise OSError('A pasta extra está indisponível.')
+        if destino.resolve() == self.pasta.resolve():
+            return local
+        alvo = destino / local.name
+        if not alvo.is_file() or alvo.stat().st_size != local.stat().st_size:
+            with TemporaryDirectory(prefix='.copia-repasses-', dir=destino) as temporária:
+                parcial = Path(temporária) / local.name
+                with local.open('rb') as entrada, parcial.open('wb') as saída:
+                    copyfileobj(entrada, saída)
+                    saída.flush()
+                    os.fsync(saída.fileno())
+                if os.name != 'nt':
+                    parcial.chmod(0o600)
+                parcial.replace(alvo)
+        self.manter_última_do_dia(self.cópias(destino, origem), alvo)
+        return alvo
+
+    def executar(self, forçar=False):
+        origem, local = self.criar_local(forçar)
+        try:
+            destino = self.destino()
+            extra = self.replicar(destino, origem, local) if destino else None
+        except OSError as erro:
+            return local, None, str(erro)
+        return local, extra, ''
 
 
 def linha_status(repasse):
@@ -564,6 +718,17 @@ class Aplicativo:
     def __init__(self, raiz, repositorio):
         self.raiz = raiz
         self.repo = repositorio
+        self.copias = CopiasAutomaticas(repositorio.caminho)
+        self.resultado_cópia = Queue()
+        self.copia_ativa = self.copia_pendente = self.copia_forçada = False
+        self.fechando = self.falha_local = False
+        self.assistente = None
+        self.próxima_cópia = time.monotonic()
+        self.status_backup = tk.StringVar(raiz, value='Preparando o backup automático…')
+        self.resumo_backup = tk.StringVar(raiz, value='Backup em preparação')
+        self.detalhe_backup = tk.StringVar(raiz)
+        self.repo.ao_salvar = self.agendar_backup
+        raiz.protocol('WM_DELETE_WINDOW', self.fechar)
         versão = os.environ.get('REPASSES_VERSAO_LOCAL', '')
         raiz.title(' '.join(filter(None, ('Repasses da clínica', versão))))
         raiz.geometry('1150x760')
@@ -579,7 +744,7 @@ class Aplicativo:
         self.título.pack(side='left')
         ttk.Label(barra, text=versão, style='Quiet.TLabel').pack(side='right', padx=(12, 0))
         ttk.Button(barra, text='Identidade da clínica', command=self.editar_perfil).pack(side='right')
-        ttk.Button(barra, text='Fazer backup', command=self.backup).pack(side='right', padx=7)
+        ttk.Button(barra, text='Dados e backup', command=self.dados_e_backup).pack(side='right', padx=7)
 
         base = ttk.Frame(raiz, padding=(28, 24))
         base.pack(fill='both', expand=True)
@@ -590,8 +755,8 @@ class Aplicativo:
         ttk.Label(título, text='Recibos de repasse', style='Hero.TLabel').pack(anchor='w')
         ttk.Label(título, text='Acompanhe a emissão, o envio e as assinaturas.',
                   style='Hint.TLabel').pack(anchor='w')
-        ttk.Button(topo, text='Novo recibo', command=self.novo,
-                   style='Primary.TButton').pack(side='right', anchor='n', pady=(5, 0))
+        self.botão_recibo = ttk.Button(topo, text='Novo recibo', command=self.novo, style='Primary.TButton')
+        self.botão_recibo.pack(side='right', anchor='n', pady=(5, 0))
 
         painéis = ttk.Frame(base)
         painéis.pack(fill='x', pady=(0, 13))
@@ -663,16 +828,24 @@ class Aplicativo:
         self.marcar = ttk.Button(ações, text='Marcar como enviado', command=self.marcar_enviado)
         self.marcar.pack(side='left', padx=6)
         ttk.Button(ações, text='Validar assinatura', command=self.abrir_validador).pack(side='left')
-        self.aviso = ttk.Label(base, text='Histórico armazenado neste computador.', style='Hint.TLabel')
-        self.aviso.pack(anchor='w', pady=(8, 0))
+        self.rodapé = ttk.Frame(base)
+        self.rodapé.pack(fill='x', pady=(8, 0))
+        self.aviso = ttk.Label(self.rodapé, text='Histórico armazenado neste computador.', style='Hint.TLabel')
+        self.aviso.pack(side='left')
+        ttk.Label(self.rodapé, textvariable=self.resumo_backup, style='Hint.TLabel').pack(side='right')
+        self.atualizar_atalho_rascunho()
         self.recarregar()
         self.aplicar_perfil()
+        self.raiz.after(100, self.acompanhar_backup)
 
     def filtrar(self, *_):
         self.recarregar(self.selecionado())
 
+    def atualizar_atalho_rascunho(self):
+        self.botão_recibo.configure(text='Continuar rascunho' if self.repo.tem_rascunho() else 'Novo recibo')
+
     def novo(self):
-        AssistenteRecibo(self)
+        self.assistente = AssistenteRecibo(self)
 
     def aplicar_perfil(self):
         self.perfil = self.repo.perfil()
@@ -775,7 +948,7 @@ class Aplicativo:
         if not registro:
             self.detalhe.pack_forget()
             return
-        self.detalhe.pack(fill='x', pady=(10, 0), before=self.aviso)
+        self.detalhe.pack(fill='x', pady=(10, 0), before=self.rodapé)
         self.info.configure(text=f"{codigo}   ·   {registro['forma']} em {data_br(registro['data'])}")
         for tipo, (etiqueta, salvar, anexar) in self.linhas.items():
             presente = tipo in arquivos
@@ -893,9 +1066,139 @@ class Aplicativo:
         except (OSError, ValueError, sqlite3.Error) as erro:
             messagebox.showerror('Falha ao anexar o documento', str(erro), parent=self.raiz)
 
-    def backup(self):
+    def agendar_backup(self, forçar=False):
+        self.copia_pendente = True
+        self.copia_forçada = self.copia_forçada or forçar
+        self.próxima_cópia = time.monotonic() + (0 if forçar or self.fechando else 1.5)
+
+    def acompanhar_backup(self):
+        try:
+            local, extra, erro, falha_local = self.resultado_cópia.get_nowait()
+        except Empty:
+            pass
+        else:
+            self.copia_ativa = False
+            self.falha_local = falha_local
+            if falha_local:
+                self.resumo_backup.set('Backup automático pendente')
+            elif erro:
+                self.resumo_backup.set('Backup local salvo · cópia extra pendente')
+            else:
+                self.resumo_backup.set('Backup automático atualizado')
+            if local:
+                try:
+                    data = datetime.fromtimestamp(local.stat().st_mtime).strftime('%d/%m/%Y às %H:%M')
+                except OSError:
+                    data = 'hora indisponível'
+                self.status_backup.set(f'Última cópia local: {data}.')
+            if falha_local:
+                self.status_backup.set('Backup automático pendente: não foi possível gravar a cópia local.')
+            elif erro:
+                self.status_backup.set(self.status_backup.get() + ' Pasta extra indisponível.')
+            elif extra:
+                self.status_backup.set(self.status_backup.get() + ' Cópia extra disponível.')
+            self.detalhe_backup.set(erro)
+
+        if self.fechando and not self.copia_ativa and not self.copia_pendente:
+            if self.falha_local:
+                messagebox.showwarning('Backup automático pendente',
+                    'O histórico continua no computador. Não foi possível criar a cópia automática ao fechar.',
+                    parent=self.raiz)
+            self.raiz.destroy()
+            return
+
+        agora = time.monotonic()
+        if not self.copia_ativa and agora >= self.próxima_cópia:
+            self.copia_ativa = True
+            self.copia_pendente = False
+            forçar = self.copia_forçada
+            self.copia_forçada = False
+            self.próxima_cópia = agora + 45
+
+            def copiar():
+                try:
+                    local, extra, erro = self.copias.executar(forçar)
+                except (OSError, sqlite3.Error, ValueError) as erro:
+                    self.resultado_cópia.put((None, None, str(erro), True))
+                else:
+                    self.resultado_cópia.put((local, extra, erro, False))
+
+            Thread(target=copiar, daemon=True).start()
+
+        self.raiz.after(250, self.acompanhar_backup)
+
+    def fechar(self):
+        if self.fechando:
+            return
+        if self.assistente is not None and self.assistente.janela.winfo_exists():
+            if not self.assistente.guardar_e_fechar():
+                return
+        self.fechando = True
+        self.aviso.configure(text='Fechando o aplicativo após conferir o backup local…')
+        self.agendar_backup()
+
+    def dados_e_backup(self):
+        janela = self.janela('Dados e backup')
+        área = ttk.Frame(janela, padding=21)
+        área.pack(fill='both', expand=True)
+        ttk.Label(área, text='Backup automático', font=('TkDefaultFont', 14, 'bold')).pack(anchor='w')
+        ttk.Label(área, text='A cópia inclui os dados preenchidos, o histórico e os PDFs arquivados.',
+                  wraplength=485).pack(anchor='w', pady=(7, 12))
+        ttk.Label(área, text='Pasta local').pack(anchor='w')
+        ttk.Label(área, text=str(self.copias.pasta), wraplength=485).pack(anchor='w', pady=(0, 9))
+        caminho = tk.StringVar(janela)
+
+        def atualizar_destino():
+            try:
+                destino = self.copias.destino()
+            except OSError:
+                destino = None
+            caminho.set(str(destino) if destino else 'Pasta extra ainda não configurada.')
+
+        def escolher_pasta():
+            escolha = filedialog.askdirectory(parent=janela, title='Escolher pasta para a cópia extra')
+            if escolha:
+                if Path(escolha).resolve() == self.copias.pasta.resolve():
+                    messagebox.showinfo('Pasta extra', 'Escolha uma pasta diferente da pasta do backup local.',
+                                        parent=janela)
+                    return
+                try:
+                    self.copias.configurar(Path(escolha))
+                except OSError as erro:
+                    messagebox.showerror('Não foi possível salvar o destino', str(erro), parent=janela)
+                    return
+                atualizar_destino()
+                self.agendar_backup(forçar=True)
+
+        atualizar_destino()
+        def parar_cópia_extra():
+            try:
+                self.copias.configurar(None)
+            except OSError as erro:
+                messagebox.showerror('Não foi possível salvar o destino', str(erro), parent=janela)
+                return
+            atualizar_destino()
+            self.agendar_backup()
+
+        ttk.Label(área, text='Pasta extra (opcional)').pack(anchor='w')
+        ttk.Label(área, textvariable=caminho, wraplength=485).pack(anchor='w')
+        destinos = ttk.Frame(área)
+        destinos.pack(fill='x', pady=(6, 10))
+        ttk.Button(destinos, text='Escolher pasta extra', command=escolher_pasta).pack(side='left')
+        ttk.Button(destinos, text='Usar apenas a pasta local', command=parar_cópia_extra).pack(side='left', padx=7)
+        ttk.Label(área, textvariable=self.status_backup, wraplength=485).pack(anchor='w')
+        ttk.Label(área, textvariable=self.detalhe_backup, wraplength=485).pack(anchor='w')
+        ações = ttk.Frame(área)
+        ações.pack(fill='x', pady=(12, 0))
+        ttk.Button(ações, text='Atualizar backup agora',
+                   command=lambda: self.agendar_backup(forçar=True), style='Primary.TButton').pack(side='left')
+        ttk.Button(ações, text='Salvar cópia manual…',
+                   command=lambda: self.backup(janela)).pack(side='left', padx=(8, 0))
+
+    def backup(self, janela=None):
+        janela = janela or self.raiz
         nome = f'repasses-backup-{datetime.now():%Y-%m-%d-%H%M%S}.sqlite3'
-        destino = filedialog.asksaveasfilename(parent=self.raiz, initialfile=nome,
+        destino = filedialog.asksaveasfilename(parent=janela, initialfile=nome,
                                                 defaultextension='.sqlite3')
         if not destino:
             return
@@ -903,7 +1206,7 @@ class Aplicativo:
             self.repo.backup(destino)
             self.aviso.configure(text='Backup salvo. Guarde a cópia em local de acesso restrito.')
         except (OSError, sqlite3.Error) as erro:
-            messagebox.showerror('Falha no backup', str(erro), parent=self.raiz)
+            messagebox.showerror('Falha no backup', str(erro), parent=janela)
 
     @staticmethod
     def abrir_assinador():
@@ -928,12 +1231,15 @@ class AssistenteRecibo:
         self.janela.geometry('1050x730')
         self.janela.minsize(800, 620)
         self.janela.configure(background=PALETA['fundo'])
-        self.janela.protocol('WM_DELETE_WINDOW', self.cancelar)
-        self.janela.bind('<Escape>', lambda _: self.cancelar())
+        self.janela.protocol('WM_DELETE_WINDOW', self.guardar_e_fechar)
+        self.janela.bind('<Escape>', lambda _: self.guardar_e_fechar())
         self.etapa = 0
         self.origem = ''
         self.demonstrativo = None
         self.comprovante = None
+        self.comprovante_bytes = None
+        self.rascunho_timer = None
+        self.anexos_alterados = False
         self.indice = None
         self.opções = []
         self.resumos = 0
@@ -956,6 +1262,7 @@ class AssistenteRecibo:
             data=tk.StringVar(self.janela),
             referencia_pix=tk.StringVar(self.janela),
         )
+        self.recuperar_rascunho()
 
         cabeçalho = ttk.Frame(self.janela, style='Card.TFrame', padding=(23, 10))
         cabeçalho.pack(fill='x')
@@ -977,7 +1284,8 @@ class AssistenteRecibo:
         rodapé.pack(side='bottom', fill='x', pady=(12, 0))
         self.voltar = ttk.Button(rodapé, text='Voltar', command=self.retroceder)
         self.voltar.pack(side='left')
-        ttk.Button(rodapé, text='Cancelar', command=self.cancelar).pack(side='left', padx=8)
+        ttk.Button(rodapé, text='Guardar e fechar', command=self.guardar_e_fechar).pack(side='left', padx=8)
+        ttk.Button(rodapé, text='Descartar', command=self.cancelar).pack(side='left')
         self.avançar = ttk.Button(rodapé, text='Continuar', style='Primary.TButton', command=self.seguir)
         self.avançar.pack(side='right')
         corpo = ttk.Frame(trabalho)
@@ -991,11 +1299,72 @@ class AssistenteRecibo:
         for variável in self.entradas.values():
             variável.trace_add('write', self.entrada_alterada)
 
+    def recuperar_rascunho(self):
+        rascunho = self.app.repo.rascunho()
+        if rascunho is None:
+            return
+        dados, self.demonstrativo, self.comprovante_bytes = rascunho
+        self.manual = True
+        self.arquivo = self.demonstrativo
+        self.origem = dados['origem']
+        self.página = Demonstrativo(*dados['página']) if dados['página'] else None
+        self.comprovante = dados['comprovante']
+        for chave, valor in dados['campos'].items():
+            if chave in self.entradas:
+                self.entradas[chave].set(valor)
+        # Uma revisão restaurada volta ao pagamento para revalidar antes de emitir.
+        self.etapa = max(1, min(dados['etapa'], 2))
+
+    def agendar_rascunho(self):
+        if self.demonstrativo is None:
+            return
+        if self.rascunho_timer:
+            self.janela.after_cancel(self.rascunho_timer)
+        self.rascunho_timer = self.janela.after(450, self.salvar_rascunho)
+
+    def cancelar_timer(self):
+        if self.rascunho_timer:
+            self.janela.after_cancel(self.rascunho_timer)
+            self.rascunho_timer = None
+
+    def salvar_rascunho(self):
+        self.cancelar_timer()
+        if self.demonstrativo is None:
+            return True
+        dados = dict(etapa=self.etapa, origem=Path(self.origem).name, página=self.página,
+                     comprovante=self.comprovante,
+                     campos={chave: variável.get() for chave, variável in self.entradas.items()})
+        anexos = (self.demonstrativo, self.comprovante_bytes) if self.anexos_alterados else None
+        try:
+            self.app.repo.salvar_rascunho(dados, anexos)
+        except (OSError, sqlite3.Error) as erro:
+            self.erro.configure(text=f'Não foi possível guardar o rascunho: {erro}')
+            return False
+        self.anexos_alterados = False
+        return True
+
+    def guardar_e_fechar(self):
+        if not self.salvar_rascunho():
+            return False
+        foi_guardado = self.demonstrativo is not None
+        self.janela.destroy()
+        self.app.atualizar_atalho_rascunho()
+        if foi_guardado:
+            self.app.aviso.configure(text='Rascunho guardado. Use Continuar rascunho para retomá-lo.')
+        return True
+
     def cancelar(self):
-        alterado = self.etapa > 0 or self.origem or self.ocupado
-        if not alterado or messagebox.askyesno(
-                'Cancelar recibo', 'Descartar este preenchimento?', parent=self.janela):
-            self.janela.destroy()
+        if not messagebox.askyesno('Descartar rascunho', 'Descartar os dados deste rascunho?',
+                                   parent=self.janela):
+            return
+        self.cancelar_timer()
+        try:
+            self.app.repo.descartar_rascunho()
+        except sqlite3.Error as erro:
+            self.erro.configure(text=str(erro))
+            return
+        self.janela.destroy()
+        self.app.atualizar_atalho_rascunho()
 
     def mostrar(self):
         self.controles.clear()
@@ -1017,6 +1386,7 @@ class AssistenteRecibo:
         self.validar_etapa()
 
     def entrada_alterada(self, *_):
+        self.agendar_rascunho()
         if self.etapa in (1, 2):
             self.validar_etapa()
             self.atualizar_contexto()
@@ -1143,6 +1513,8 @@ class AssistenteRecibo:
                     'O PDF selecionado contém apenas o demonstrativo do médico deste recibo?',
                     parent=self.janela):
                 return
+            self.cancelar_timer()
+            self.demonstrativo = None
             self.limpar_dados_individuais()
             self.manual, self.origem, self.arquivo = True, caminho, conteúdo
             self.indice = self.escolha = self.página = None
@@ -1184,6 +1556,8 @@ class AssistenteRecibo:
             self.leitor, self.arquivo, self.opções, self.resumos = resultado
             self.indice = 0 if len(self.opções) == 1 else None
             self.escolha = self.página = None
+            self.cancelar_timer()
+            self.demonstrativo = None
             self.manual, self.origem = False, caminho
             self.mostrar()
 
@@ -1243,10 +1617,12 @@ class AssistenteRecibo:
                                         filetypes=[('Comprovantes', ('*.pdf', '*.jpg', '*.jpeg', '*.png'))])
             if caminho:
                 try:
-                    ler_documento(caminho, True)
-                    self.comprovante = caminho
-                    nome.configure(text=Path(caminho).name)
+                    self.comprovante_bytes, _ = ler_documento(caminho, True)
+                    self.comprovante = Path(caminho).name
+                    nome.configure(text=self.comprovante)
                     self.erro.configure(text='')
+                    self.anexos_alterados = True
+                    self.salvar_rascunho()
                 except (OSError, ValueError) as erro:
                     self.erro.configure(text=str(erro))
 
@@ -1256,12 +1632,16 @@ class AssistenteRecibo:
 
     def remover_comprovante(self):
         self.comprovante = None
+        self.comprovante_bytes = None
+        self.anexos_alterados = True
         self.mostrar()
+        self.salvar_rascunho()
 
     def limpar_dados_individuais(self):
         for chave in ('medico', 'cpf', 'periodo', 'valor', 'referencia_pix', 'forma', 'data', 'outra_forma'):
             self.entradas[chave].set('')
         self.comprovante = None
+        self.comprovante_bytes = None
 
     def tela_revisao(self):
         recibo = self.dados_validados
@@ -1285,12 +1665,15 @@ class AssistenteRecibo:
     def retroceder(self):
         self.etapa -= 1
         self.mostrar()
+        self.salvar_rascunho()
 
     def seguir(self):
         dados = {chave: variável.get() for chave, variável in self.entradas.items()}
         try:
             if self.etapa == 0:
                 if self.manual:
+                    if self.demonstrativo is None:
+                        self.anexos_alterados = True
                     self.demonstrativo = self.arquivo
                 elif self.indice is not None:
                     nova = self.opções[self.indice]
@@ -1303,6 +1686,7 @@ class AssistenteRecibo:
                         self.entradas['medico'].set(nova.médico)
                         self.entradas['periodo'].set(nova.período)
                         self.demonstrativo, self.página, self.escolha = página, nova, self.indice
+                        self.anexos_alterados = True
                 else:
                     return
             elif self.etapa == 1:
@@ -1315,11 +1699,14 @@ class AssistenteRecibo:
                 self.dados_validados = validar(dados)
             else:
                 self.avançar.configure(state='disabled')
+                self.cancelar_timer()
                 codigo = self.app.repo.cadastrar(
-                    dados, self.demonstrativo, self.comprovante, self.app.logo_recibo,
+                    dados, self.demonstrativo, self.comprovante_bytes, self.app.logo_recibo,
                     total_relatorio=self.página.saldo if self.página else '',
-                    total_medico_relatorio=self.página.total_médico if self.página else '')
+                    total_medico_relatorio=self.página.total_médico if self.página else '',
+                    concluir_rascunho=True)
                 self.janela.destroy()
+                self.app.atualizar_atalho_rascunho()
                 self.app.busca.set('')
                 self.app.filtro.set('Todas as situações')
                 self.app.recarregar(codigo)
@@ -1336,6 +1723,7 @@ class AssistenteRecibo:
             return
         self.etapa += 1
         self.mostrar()
+        self.salvar_rascunho()
 
 
 def main():

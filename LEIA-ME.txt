@@ -54,13 +54,29 @@ que pode cobrar tarifas conforme o plano. O e-mail é enviado pela clínica.
 Dados e backup
 
 O banco de dados fica em %LOCALAPPDATA%\RepassesClinica\repasses.sqlite3.
-O histórico e os anexos pertencem ao perfil Windows que usa o aplicativo.
-Use Fazer backup e guarde o arquivo em local de acesso restrito.
+O aplicativo cria uma cópia automática em %LOCALAPPDATA%\RepassesClinica\Backups
+ao abrir e após salvar dados. Cada cópia contém o histórico, os dados
+preenchidos, o demonstrativo, o recibo, o comprovante de pagamento e o PDF
+assinado, quando anexados. Depois que um demonstrativo individual é
+selecionado, o rascunho também é salvo e pode ser retomado em Continuar rascunho.
+Use Guardar e fechar para sair sem emitir. Descartar apaga o rascunho ativo.
+
+O programa conserva a cópia mais recente de cada dia em que houver backup.
+Em Dados e backup, use Escolher pasta extra para copiar automaticamente a
+versão mais recente para um segundo disco ou uma pasta da clínica. Se a pasta
+extra estiver indisponível, o programa mantém a cópia local e tenta novamente
+enquanto estiver aberto e na próxima abertura. Os backups permanecem em
+arquivos SQLite. Salvar cópia manual gera uma cópia adicional na pasta escolhida.
+
+A pasta local usa o mesmo disco dos dados do aplicativo. Para proteger as
+cópias contra a perda do disco, selecione um destino extra em outro dispositivo.
+O banco, os backups e os PDFs exportados contêm dados pessoais. Guarde-os
+em local de acesso restrito. As cópias são mantidas no computador ou na
+pasta que a clínica configurar, sem envio ao GitHub.
 
 Para restaurar, feche o aplicativo, preserve uma cópia do banco atual e
-copie o backup para a pasta acima com o nome repasses.sqlite3. Abra o
-aplicativo novamente. O banco, o backup e os PDFs exportados contêm dados
-pessoais. Mantenha-os em pastas restritas à equipe autorizada.
+copie um backup para a pasta de dados com o nome repasses.sqlite3. Abra
+o aplicativo novamente.
 
 Atualizações
 
