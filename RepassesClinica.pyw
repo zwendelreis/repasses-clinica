@@ -1,4 +1,5 @@
 """Aplicativo local para preparar e arquivar repasses de honorários."""
+from calendar import monthrange
 from contextlib import closing
 from datetime import date, datetime
 from hashlib import sha256
@@ -36,6 +37,11 @@ SHA_LEITOR = '33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c'
 PALETA = {'fundo': '#F4F6F9', 'branco': '#FFFFFF', 'marinho': '#111C35',
           'azul': '#2446A6', 'texto': '#17233B', 'suave': '#52617B', 'borda': '#DCE3ED',
           'tinta': '#EDF2FD', 'erro': '#A12E3A'}
+CENTRAL = {'fundo': '#111827', 'nav': '#0D1525', 'painel': '#1A263A', 'borda': '#334763',
+           'seleção': '#263B60', 'texto': '#F6F8FF', 'suave': '#AFBED6', 'azul': '#AAC2FF',
+           'marinho': '#14254E', 'erro': '#FFB8BF'}
+MESES = ('Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto',
+         'Setembro', 'Outubro', 'Novembro', 'Dezembro')
 PASTA_DADOS = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local' / 'share') / 'RepassesClinica'
 DOCUMENTOS = {
     'demonstrativo': ('Demonstrativo do repasse', 'demonstrativo.pdf'),
@@ -51,6 +57,26 @@ DADOS_RECIBO = (
 FORMAS = ('Pix', 'Transferência bancária', 'Dinheiro', 'Cartão', 'Cheque', 'Outra')
 ETAPAS = ('Relatório', 'Dados do recibo', 'Pagamento', 'Revisão')
 SITUACOES = ('Pronto para envio', 'Aguardando assinatura', 'Recibo arquivado')
+
+
+def limites_mês(referência):
+    return referência.replace(day=1), referência.replace(day=monthrange(referência.year, referência.month)[1])
+
+
+def intervalo_datas(texto_inicial, texto_final):
+    def data_digitada(valor):
+        valor = valor.strip()
+        if not re.fullmatch(r'\d{2}/\d{2}/\d{4}', valor):
+            raise ValueError
+        return datetime.strptime(valor, '%d/%m/%Y').date()
+
+    try:
+        início, fim = map(data_digitada, (texto_inicial, texto_final))
+    except ValueError as erro:
+        raise ValueError('Informe duas datas válidas no formato DD/MM/AAAA.') from erro
+    if início > fim:
+        raise ValueError('A data inicial deve ser igual ou anterior à data final.')
+    return início, fim
 
 
 def brl(centavos):
@@ -535,11 +561,14 @@ class Repositorio:
             self._guardar(codigo, tipo, nome, conteudo)
         self.ao_salvar()
 
-    def listar(self):
-        return self.db.execute('''
+    def listar(self, intervalo=None):
+        filtro = 'WHERE r.data BETWEEN ? AND ?' if intervalo else ''
+        valores = tuple(data.isoformat() for data in intervalo) if intervalo else ()
+        ordem = 'r.data DESC, r.criado DESC' if intervalo else 'r.criado DESC'
+        return self.db.execute(f'''
             SELECT r.*, EXISTS(SELECT 1 FROM documento d WHERE d.repasse=r.id AND d.tipo='assinado') assinado
-            FROM repasse r ORDER BY r.criado DESC, r.id DESC
-        ''').fetchall()
+            FROM repasse r {filtro} ORDER BY {ordem}, r.id DESC
+        ''', valores).fetchall()
 
     def repasse(self, codigo):
         return self.db.execute('SELECT * FROM repasse WHERE id=?', (codigo,)).fetchone()
@@ -740,6 +769,47 @@ def tema(raiz):
                          foreground=PALETA['texto'], bordercolor=PALETA['erro'])
 
 
+    estilo.configure('Central.TFrame', background=CENTRAL['fundo'])
+    estilo.configure('Central.Nav.TFrame', background=CENTRAL['nav'])
+    estilo.configure('Central.Card.TFrame', background=CENTRAL['painel'])
+    for nome, fundo, cor, tipo, negrito in (
+        ('Brand', 'nav', 'texto', 12, True), ('NavFocus', 'seleção', 'azul', 10, True),
+        ('NavQuiet', 'nav', 'suave', 9, False), ('Hero', 'fundo', 'texto', 25, True),
+        ('Hint', 'fundo', 'suave', 10, False), ('Section', 'painel', 'texto', 14, True),
+        ('Metric', 'painel', 'texto', 18, True), ('Quiet', 'painel', 'suave', 9, False),
+        ('Card', 'painel', 'texto', 10, False), ('Tag', 'seleção', 'azul', 9, True),
+        ('Error', 'painel', 'erro', 10, False),
+    ):
+        estilo.configure(f'Central.{nome}.TLabel', background=CENTRAL[fundo],
+                         foreground=CENTRAL[cor], font=(família, tipo, 'bold' if negrito else 'normal'))
+    for nome, fundo, cor, preenchimento in (
+        ('Central.TButton', 'seleção', 'texto', (9, 5)),
+        ('Central.Small.TButton', 'painel', 'azul', (5, 4)),
+        ('Central.Nav.TButton', 'nav', 'texto', (6, 6)),
+        ('Central.Primary.TButton', 'azul', 'marinho', (12, 7)),
+    ):
+        estilo.configure(nome, background=CENTRAL[fundo], foreground=CENTRAL[cor],
+                         bordercolor=CENTRAL['borda'], padding=preenchimento, focuscolor=CENTRAL['azul'])
+        estilo.map(nome, background=[('disabled', CENTRAL['nav']),
+                                     ('active', '#BCD0FF' if nome == 'Central.Primary.TButton' else '#354B70')],
+                   foreground=[('disabled', CENTRAL['suave'])])
+    estilo.configure('Central.TEntry', fieldbackground=CENTRAL['nav'], foreground=CENTRAL['texto'],
+                     insertcolor=CENTRAL['texto'], bordercolor=CENTRAL['borda'])
+    estilo.configure('Central.TRadiobutton', background=CENTRAL['painel'], foreground=CENTRAL['suave'],
+                     indicatorbackground=CENTRAL['nav'], indicatorforeground=CENTRAL['azul'], padding=(2, 3))
+    estilo.map('Central.TRadiobutton', foreground=[('selected', CENTRAL['azul'])],
+               background=[('active', CENTRAL['seleção'])])
+    estilo.configure('Central.Treeview', fieldbackground=CENTRAL['painel'], background=CENTRAL['painel'],
+                     foreground=CENTRAL['texto'], bordercolor=CENTRAL['borda'], rowheight=33)
+    estilo.configure('Central.Treeview.Heading', background=CENTRAL['seleção'], foreground=CENTRAL['texto'],
+                     padding=(4, 6))
+    estilo.map('Central.Treeview', background=[('selected', CENTRAL['seleção'])],
+               foreground=[('selected', CENTRAL['texto'])])
+    estilo.map('Central.Treeview.Heading', background=[('active', CENTRAL['seleção'])])
+    estilo.configure('Central.Vertical.TScrollbar', background=CENTRAL['seleção'], troughcolor=CENTRAL['painel'],
+                     bordercolor=CENTRAL['borda'], arrowcolor=CENTRAL['suave'])
+
+
 class Aplicativo:
     def __init__(self, raiz, repositorio):
         self.raiz = raiz
@@ -757,112 +827,262 @@ class Aplicativo:
         raiz.protocol('WM_DELETE_WINDOW', self.fechar)
         versão = os.environ.get('REPASSES_VERSAO_LOCAL', '')
         raiz.title(' '.join(filter(None, ('Repasses da clínica', versão))))
-        raiz.geometry('1150x760')
-        raiz.minsize(900, 660)
+        raiz.geometry('1280x800')
+        raiz.minsize(980, 710)
         tema(raiz)
+        raiz.configure(background=CENTRAL['fundo'])
+        self.mês = date.today().replace(day=1)
+        self.intervalo = None
 
-        barra = ttk.Frame(raiz, style='Card.TFrame', padding=(25, 10))
-        barra.pack(fill='x')
-        self.marca = tk.Label(barra, text='P', font=('TkDefaultFont', 16, 'bold'), width=2,
-                              background=PALETA['azul'], foreground=PALETA['branco'])
-        self.marca.pack(side='left', padx=(0, 10))
-        self.título = ttk.Label(barra, text='Repasses da clínica', style='Brand.TLabel')
-        self.título.pack(side='left')
-        ttk.Label(barra, text=versão, style='Quiet.TLabel').pack(side='right', padx=(12, 0))
-        ttk.Button(barra, text='Identidade da clínica', command=self.editar_perfil).pack(side='right')
-        ttk.Button(barra, text='Dados e backup', command=self.dados_e_backup).pack(side='right', padx=7)
+        barra = ttk.Frame(raiz, style='Central.Nav.TFrame', padding=(15, 19), width=183)
+        barra.pack(side='left', fill='y')
+        barra.pack_propagate(False)
+        self.marca = tk.Label(barra, text='P', font=('TkDefaultFont', 17, 'bold'), width=2,
+                              background=CENTRAL['azul'], foreground=CENTRAL['marinho'])
+        self.marca.pack(anchor='w')
+        self.título = ttk.Label(barra, text='Repasses da clínica', style='Central.Brand.TLabel',
+                                wraplength=151, justify='left')
+        self.título.pack(anchor='w', pady=(8, 22))
+        ttk.Label(barra, text='Repasses', style='Central.NavFocus.TLabel',
+                  padding=(9, 8)).pack(fill='x', pady=(0, 5))
+        ttk.Button(barra, text='Identidade da clínica', style='Central.Nav.TButton',
+                   command=self.editar_perfil).pack(fill='x', pady=2)
+        ttk.Button(barra, text='Dados e backup', style='Central.Nav.TButton',
+                   command=self.dados_e_backup).pack(fill='x', pady=2)
+        ttk.Label(barra, text=versão, style='Central.NavQuiet.TLabel').pack(side='bottom', anchor='w')
 
-        base = ttk.Frame(raiz, padding=(28, 24))
+        base = ttk.Frame(raiz, padding=(19, 15), style='Central.TFrame')
         base.pack(fill='both', expand=True)
-        topo = ttk.Frame(base)
-        topo.pack(fill='x', pady=(0, 15))
-        título = ttk.Frame(topo)
+        topo = ttk.Frame(base, style='Central.TFrame')
+        topo.pack(fill='x', pady=(0, 12))
+        título = ttk.Frame(topo, style='Central.TFrame')
         título.pack(side='left')
-        ttk.Label(título, text='Recibos de repasse', style='Hero.TLabel').pack(anchor='w')
-        ttk.Label(título, text='Acompanhe a emissão, o envio e as assinaturas.',
-                  style='Hint.TLabel').pack(anchor='w')
-        self.botão_recibo = ttk.Button(topo, text='Novo recibo', command=self.novo, style='Primary.TButton')
+        ttk.Label(título, text='Central de repasses', style='Central.Hero.TLabel').pack(anchor='w')
+        ttk.Label(título, text='Consulte pagamentos e acompanhe a devolução dos recibos.',
+                  style='Central.Hint.TLabel').pack(anchor='w')
+        self.botão_recibo = ttk.Button(topo, text='Novo recibo', command=self.novo,
+                                      style='Central.Primary.TButton')
         self.botão_recibo.pack(side='right', anchor='n', pady=(5, 0))
 
-        painéis = ttk.Frame(base)
-        painéis.pack(fill='x', pady=(0, 13))
+        período = ttk.Frame(base, style='Central.Card.TFrame', padding=(10, 8))
+        período.pack(fill='x', pady=(0, 10))
+        self.anterior_mês = ttk.Button(período, text='‹', width=3, style='Central.TButton',
+                                      command=lambda: self.navegar_mês(-1))
+        self.anterior_mês.pack(side='left')
+        descrições = ttk.Frame(período, style='Central.Card.TFrame')
+        descrições.pack(side='left', padx=9)
+        self.rótulo_período = ttk.Label(descrições, style='Central.Section.TLabel')
+        self.rótulo_período.pack(anchor='w')
+        self.rótulo_datas = ttk.Label(descrições, style='Central.Quiet.TLabel')
+        self.rótulo_datas.pack(anchor='w')
+        self.próximo_mês = ttk.Button(período, text='›', width=3, style='Central.TButton',
+                                     command=lambda: self.navegar_mês(1))
+        self.próximo_mês.pack(side='left')
+        self.mês_em_andamento = ttk.Label(período, text='Mês em andamento', style='Central.Tag.TLabel',
+                                          padding=(7, 4))
+        ttk.Button(período, text='Datas específicas', style='Central.TButton',
+                   command=self.consultar_datas).pack(side='right')
+        ttk.Button(período, text='Mês atual', style='Central.TButton',
+                   command=self.ir_ao_mês_atual).pack(side='right', padx=6)
+
+        painéis = ttk.Frame(base, style='Central.TFrame')
+        painéis.pack(fill='x', pady=(0, 10))
         self.indicadores = {}
-        for índice, situação in enumerate(SITUACOES):
+        for índice, (situação, rótulo) in enumerate(zip(SITUACOES,
+                ('Prontos para envio', 'Aguardando assinatura', 'Arquivados no período'))):
             painéis.columnconfigure(índice, weight=1, uniform='indicador')
-            cartão = ttk.Frame(painéis, style='Card.TFrame', padding=(13, 7))
-            cartão.grid(row=0, column=índice, sticky='ew', padx=(0, 8 if índice < 2 else 0))
-            ttk.Label(cartão, text=situação, style='Quiet.TLabel').pack(anchor='w')
-            valor = ttk.Label(cartão, style='Metric.TLabel')
+            cartão = ttk.Frame(painéis, style='Central.Card.TFrame', padding=(10, 5))
+            cartão.grid(row=0, column=índice, sticky='ew', padx=(0, 7 if índice < 2 else 0))
+            ttk.Label(cartão, text=rótulo, style='Central.Quiet.TLabel').pack(anchor='w')
+            valor = ttk.Label(cartão, style='Central.Metric.TLabel')
             valor.pack(anchor='w')
             self.indicadores[situação] = valor
-        filtros = ttk.Frame(base)
-        filtros.pack(fill='x', pady=(0, 9))
+
+        self.rodapé = ttk.Frame(base, style='Central.TFrame')
+        self.rodapé.pack(fill='x', side='bottom', pady=(7, 0))
+        self.aviso = ttk.Label(self.rodapé, text='Histórico armazenado neste computador.',
+                               style='Central.Hint.TLabel', wraplength=560)
+        self.aviso.pack(side='left', anchor='w')
+        ttk.Label(self.rodapé, textvariable=self.resumo_backup, style='Central.Hint.TLabel').pack(side='right')
+
+        corpo = ttk.Frame(base, style='Central.TFrame')
+        corpo.pack(fill='both', expand=True)
+        corpo.columnconfigure(0, weight=7, minsize=416)
+        corpo.columnconfigure(1, weight=4, minsize=294)
+        corpo.rowconfigure(0, weight=1)
+        lista = ttk.Frame(corpo, style='Central.Card.TFrame', padding=11)
+        lista.grid(row=0, column=0, sticky='nsew', padx=(0, 7))
+        ttk.Label(lista, text='Recibos do período', style='Central.Section.TLabel').pack(anchor='w')
         self.busca = tk.StringVar(raiz)
         self.filtro = tk.StringVar(raiz, value='Todas as situações')
-        ttk.Label(filtros, text='Buscar médico ou período:').pack(side='left')
-        ttk.Entry(filtros, textvariable=self.busca, width=24).pack(side='left', padx=8)
-        ttk.Combobox(filtros, textvariable=self.filtro, state='readonly', width=22,
-                     values=('Todas as situações', *SITUACOES)).pack(side='right')
-        self.busca.trace_add('write', self.filtrar)
-        self.filtro.trace_add('write', self.filtrar)
+        busca = ttk.Frame(lista, style='Central.Card.TFrame')
+        busca.pack(fill='x', pady=(7, 4))
+        ttk.Label(busca, text='Buscar médico ou recibo', style='Central.Quiet.TLabel').pack(side='left')
+        ttk.Entry(busca, textvariable=self.busca, style='Central.TEntry').pack(side='left', fill='x',
+                                                                                expand=True, padx=(7, 0))
+        filtros = ttk.Frame(lista, style='Central.Card.TFrame')
+        filtros.pack(fill='x', pady=(3, 6))
+        for situação, legenda in zip(('Todas as situações', *SITUACOES),
+                                     ('Todos', 'Prontos', 'Aguardando assinatura', 'Arquivados')):
+            ttk.Radiobutton(filtros, text=legenda, value=situação, variable=self.filtro,
+                            style='Central.TRadiobutton').pack(side='left', padx=(0, 3))
 
-        lista = ttk.Frame(base, style='Card.TFrame')
-        lista.pack(fill='both', expand=True)
-        colunas = ('medico', 'periodo', 'valor', 'situação')
-        self.lista = ttk.Treeview(lista, columns=colunas, show='headings', selectmode='browse', height=4)
-        for chave, título, largura, mínima in (
-            ('medico', 'Médico', 232, 120), ('periodo', 'Período', 178, 105),
-            ('valor', 'Valor pago', 108, 90), ('situação', 'Situação', 181, 145),
+        self.vazio = ttk.Label(lista, style='Central.Quiet.TLabel')
+        self.vazio.pack(fill='x', side='bottom', pady=(6, 0))
+        tabela = ttk.Frame(lista, style='Central.Card.TFrame')
+        tabela.pack(fill='both', expand=True)
+        colunas = ('medico', 'data', 'valor', 'situação')
+        self.lista = ttk.Treeview(tabela, columns=colunas, show='headings', selectmode='browse',
+                                  height=3, style='Central.Treeview')
+        for chave, rótulo, largura, mínima in (
+            ('medico', 'Médico', 173, 88), ('data', 'Pagamento', 92, 75),
+            ('valor', 'Valor pago', 87, 67), ('situação', 'Situação', 153, 132),
         ):
-            self.lista.heading(chave, text=título)
+            self.lista.heading(chave, text=rótulo)
             self.lista.column(chave, width=largura, minwidth=mínima,
-                              anchor='e' if chave == 'valor' else 'w')
-        barra = ttk.Scrollbar(lista, orient='vertical', command=self.lista.yview)
-        self.lista.configure(yscrollcommand=barra.set)
-        barra.pack(side='right', fill='y')
+                              stretch=True, anchor='e' if chave == 'valor' else 'w')
+        barra_lista = ttk.Scrollbar(tabela, orient='vertical', command=self.lista.yview,
+                                     style='Central.Vertical.TScrollbar')
+        self.lista.configure(yscrollcommand=barra_lista.set)
+        barra_lista.pack(side='right', fill='y')
         self.lista.pack(side='left', fill='both', expand=True)
         self.lista.bind('<<TreeviewSelect>>', self.atualizar_detalhe)
-        self.vazio = ttk.Label(base, style='Hint.TLabel')
-        self.vazio.pack(fill='x', pady=(5, 0))
 
-        self.detalhe = ttk.Frame(base, style='Card.TFrame', padding=(16, 12))
-        self.detalhe.pack(fill='x', pady=(10, 0))
+        self.detalhe = ttk.Frame(corpo, style='Central.Card.TFrame', padding=(12, 10))
+        self.detalhe.grid(row=0, column=1, sticky='nsew')
         self.detalhe.columnconfigure(0, weight=1)
-        ttk.Label(self.detalhe, text='Documentos e envio', style='Section.TLabel').grid(
-            row=0, column=0, sticky='w')
-        self.info = ttk.Label(self.detalhe, style='Quiet.TLabel')
-        self.info.grid(row=1, column=0, columnspan=3, sticky='w', pady=(0, 7))
+        self.info = ttk.Label(self.detalhe, text='Selecione um recibo para ver os documentos.',
+                              style='Central.Quiet.TLabel', wraplength=275)
+        self.info.grid(row=0, column=0, columnspan=3, sticky='ew', pady=(0, 3))
+        self.médico_detalhe = ttk.Label(self.detalhe, style='Central.Section.TLabel', wraplength=270)
+        self.médico_detalhe.grid(row=1, column=0, columnspan=3, sticky='w')
+        self.pagamento_detalhe = ttk.Label(self.detalhe, style='Central.Quiet.TLabel', wraplength=270)
+        self.pagamento_detalhe.grid(row=2, column=0, columnspan=3, sticky='w', pady=(2, 5))
         self.linhas = {}
-        for linha, (tipo, (título, _)) in enumerate(DOCUMENTOS.items(), 2):
-            etiqueta = ttk.Label(self.detalhe, text=título, style='Card.TLabel')
-            etiqueta.grid(row=linha, column=0, sticky='w', pady=2)
-            salvar = ttk.Button(self.detalhe, text='Salvar cópia', style='Small.TButton',
+        for linha, (tipo, (rótulo, _)) in enumerate(DOCUMENTOS.items(), 3):
+            etiqueta = ttk.Label(self.detalhe, text=rótulo, style='Central.Card.TLabel', wraplength=215)
+            etiqueta.grid(row=linha, column=0, sticky='w', pady=1)
+            salvar = ttk.Button(self.detalhe, text='Salvar cópia', style='Central.Small.TButton',
                                 command=lambda chave=tipo: self.salvar_cópia(chave))
-            salvar.grid(row=linha, column=1, sticky='ew', padx=(8, 0), pady=2)
+            salvar.grid(row=linha, column=1, sticky='ew', padx=(5, 0), pady=1)
             anexar = None
-            if tipo in ('pix', 'assinado'):
-                anexar = ttk.Button(self.detalhe, text='Anexar', style='Small.TButton',
-                                    command=lambda chave=tipo: self.anexar(chave))
-                anexar.grid(row=linha, column=2, sticky='ew', padx=(8, 0), pady=2)
+            if tipo == 'pix':
+                anexar = ttk.Button(self.detalhe, text='Anexar', style='Central.Small.TButton',
+                                    command=lambda: self.anexar('pix'))
+                anexar.grid(row=linha, column=2, sticky='ew', padx=(4, 0), pady=1)
             self.linhas[tipo] = etiqueta, salvar, anexar
-
-        ações = ttk.Frame(self.detalhe, style='Card.TFrame')
-        ações.grid(row=6, column=0, columnspan=3, sticky='w', pady=(8, 0))
-        self.preparar = ttk.Button(ações, text='Preparar envio', command=self.preparar_envio,
-                                   style='Primary.TButton')
+        self.anexar_assinado = ttk.Button(self.detalhe, text='Anexar PDF assinado',
+                                           style='Central.Primary.TButton',
+                                           command=lambda: self.anexar('assinado'))
+        self.anexar_assinado.grid(row=7, column=0, columnspan=3, sticky='ew', pady=(7, 4))
+        self.ações_envio = ttk.Frame(self.detalhe, style='Central.Card.TFrame')
+        self.ações_envio.grid(row=8, column=0, columnspan=3, sticky='ew')
+        self.preparar = ttk.Button(self.ações_envio, text='Preparar envio', style='Central.Small.TButton',
+                                   command=self.preparar_envio)
         self.preparar.pack(side='left')
-        self.marcar = ttk.Button(ações, text='Marcar como enviado', command=self.marcar_enviado)
-        self.marcar.pack(side='left', padx=6)
-        ttk.Button(ações, text='Validar assinatura', command=self.abrir_validador).pack(side='left')
-        self.rodapé = ttk.Frame(base)
-        self.rodapé.pack(fill='x', pady=(8, 0))
-        self.aviso = ttk.Label(self.rodapé, text='Histórico armazenado neste computador.', style='Hint.TLabel')
-        self.aviso.pack(side='left')
-        ttk.Label(self.rodapé, textvariable=self.resumo_backup, style='Hint.TLabel').pack(side='right')
+        self.marcar = ttk.Button(self.ações_envio, text='Marcar como enviado', style='Central.Small.TButton',
+                                  command=self.marcar_enviado)
+        self.marcar.pack(side='left', padx=5)
+        self.validar_assinado = ttk.Button(self.detalhe, text='Validar assinatura no ITI',
+                                            style='Central.Small.TButton', command=self.abrir_validador)
+        self.validar_assinado.grid(row=9, column=0, sticky='w', pady=(4, 0))
+
+        self.busca.trace_add('write', self.filtrar)
+        self.filtro.trace_add('write', self.filtrar)
         self.atualizar_atalho_rascunho()
         self.recarregar()
         self.aplicar_perfil()
         self.raiz.after(100, self.acompanhar_backup)
+
+    def período_ativo(self):
+        return self.intervalo or limites_mês(self.mês)
+
+    def ir_ao_mês_atual(self):
+        self.mês = date.today().replace(day=1)
+        self.intervalo = None
+        self.recarregar()
+
+    def navegar_mês(self, passos):
+        referência = self.intervalo[0] if self.intervalo else self.mês
+        índice = referência.year * 12 + referência.month - 1 + passos
+        ano, mês = divmod(índice, 12)
+        if not 1 <= ano <= 9999:
+            return
+        escolhido = date(ano, mês + 1, 1)
+        atual = date.today().replace(day=1)
+        if escolhido <= atual or (self.intervalo and passos < 0):
+            self.mês, self.intervalo = min(escolhido, atual), None
+            self.recarregar()
+
+    def atualizar_período(self):
+        início, fim = self.período_ativo()
+        atual = date.today().replace(day=1)
+        if self.intervalo:
+            self.rótulo_período.configure(text=f'{início:%d/%m/%Y} a {fim:%d/%m/%Y}')
+            descrição = 'Intervalo personalizado · por data do pagamento'
+        else:
+            self.rótulo_período.configure(text=f'{MESES[início.month - 1]} de {início.year}')
+            descrição = f'1 a {fim.day} de {MESES[início.month - 1].lower()} · por data do pagamento'
+        self.rótulo_datas.configure(text=descrição)
+        self.anterior_mês.configure(state='disabled' if início.year == 1 and início.month == 1 else 'normal')
+        self.próximo_mês.configure(state='normal' if início.replace(day=1) < atual else 'disabled')
+        if not self.intervalo and self.mês == atual:
+            self.mês_em_andamento.pack(side='left', padx=6, after=self.próximo_mês)
+        else:
+            self.mês_em_andamento.pack_forget()
+
+    def consultar_datas(self):
+        janela = self.janela('Consultar por datas específicas')
+        janela.configure(background=CENTRAL['fundo'])
+        área = ttk.Frame(janela, style='Central.Card.TFrame', padding=20)
+        área.pack(fill='both', expand=True)
+        ttk.Label(área, text='Consultar por datas específicas', style='Central.Section.TLabel').pack(anchor='w')
+        ttk.Label(área, text='O intervalo usa a data em que o pagamento foi feito.',
+                  style='Central.Quiet.TLabel').pack(anchor='w', pady=(5, 13))
+        campos = ttk.Frame(área, style='Central.Card.TFrame')
+        campos.pack(fill='x')
+        entradas = []
+        for coluna, (rótulo, valor) in enumerate(zip(('Data inicial', 'Data final'), self.período_ativo())):
+            ttk.Label(campos, text=rótulo, style='Central.Card.TLabel').grid(
+                row=0, column=coluna, sticky='w', padx=(0, 8))
+            campo = ttk.Entry(campos, width=17, style='Central.TEntry')
+            campo.insert(0, valor.strftime('%d/%m/%Y'))
+            campo.grid(row=1, column=coluna, sticky='ew', padx=(0, 8), pady=(4, 7))
+            entradas.append(campo)
+        ttk.Label(área, text='Formato DD/MM/AAAA', style='Central.Quiet.TLabel').pack(anchor='w')
+        erro = ttk.Label(área, style='Central.Error.TLabel', wraplength=350)
+        erro.pack(anchor='w')
+        botões = ttk.Frame(área, style='Central.Card.TFrame')
+        botões.pack(fill='x', pady=(12, 0))
+
+        def aplicar(_evento=None):
+            try:
+                intervalo = intervalo_datas(*(campo.get() for campo in entradas))
+            except ValueError as falha:
+                erro.configure(text=str(falha))
+                return
+            self.intervalo = intervalo
+            janela.destroy()
+            self.recarregar()
+
+        ttk.Button(botões, text='Cancelar', style='Central.TButton', command=janela.destroy).pack(side='left')
+        ttk.Button(botões, text='Aplicar período', style='Central.Primary.TButton', command=aplicar).pack(side='right')
+        janela.bind('<Return>', aplicar)
+        janela.bind('<Escape>', lambda _: janela.destroy())
+        entradas[0].focus_set()
+
+    def exibir_registro(self, código, situação=None):
+        registro = self.repo.repasse(código)
+        if registro is None:
+            self.recarregar()
+            return
+        pagamento = date.fromisoformat(registro['data'])
+        início, fim = self.período_ativo()
+        if not início <= pagamento <= fim:
+            self.mês, self.intervalo = pagamento.replace(day=1), None
+        if situação and self.filtro.get() not in ('Todas as situações', situação):
+            self.filtro.set(situação)
+        self.recarregar(código)
 
     def filtrar(self, *_):
         self.recarregar(self.selecionado())
@@ -877,7 +1097,7 @@ class Aplicativo:
         self.perfil = self.repo.perfil()
         self.imagem_logo = None
         self.logo_recibo = None
-        self.marca.configure(image='', text='P', width=2, background=PALETA['azul'])
+        self.marca.configure(image='', text='P', width=2, background=CENTRAL['azul'])
         if self.perfil.get('logo'):
             imagem = tk.PhotoImage(master=self.raiz, data=self.perfil['logo'], format='png')
             tamanho = max(imagem.width(), imagem.height())
@@ -945,48 +1165,60 @@ class Aplicativo:
         return seleção[0] if seleção else None
 
     def recarregar(self, codigo=None):
+        self.atualizar_período()
         for item in self.lista.get_children():
             self.lista.delete(item)
         consulta = self.busca.get().strip().casefold()
         filtro = self.filtro.get()
         contagens = dict.fromkeys(SITUACOES, 0)
-        for repasse in self.repo.listar():
+        for repasse in self.repo.listar(self.período_ativo()):
             situação = linha_status(repasse)
             contagens[situação] += 1
             índice = f"{repasse['medico']} {repasse['periodo']} {repasse['id']}".casefold()
             if consulta not in índice or (filtro != 'Todas as situações' and situação != filtro):
                 continue
             self.lista.insert('', 'end', iid=repasse['id'], values=(
-                repasse['medico'], repasse['periodo'], brl(repasse['centavos']), situação
+                repasse['medico'], data_br(repasse['data']), brl(repasse['centavos']), situação
             ))
         for situação, total in contagens.items():
             self.indicadores[situação].configure(text=str(total))
-        if codigo and self.lista.exists(codigo):
-            self.lista.selection_set(codigo)
-            self.lista.see(codigo)
-        self.vazio.configure(text='' if self.lista.get_children() else 'Nenhum recibo nesta visualização.')
+        itens = self.lista.get_children()
+        if itens:
+            seleção = codigo if codigo and self.lista.exists(codigo) else itens[0]
+            self.lista.selection_set(seleção)
+            self.lista.see(seleção)
+        total = len(itens)
+        self.vazio.configure(text=f'{total} recibo(s) nesta visualização.' if total else
+                                  'Nenhum recibo neste período com os filtros selecionados.')
         self.atualizar_detalhe()
 
     def atualizar_detalhe(self, _evento=None):
         codigo = self.selecionado()
         registro = self.repo.repasse(codigo) if codigo else None
         arquivos = self.repo.arquivos(codigo) if registro else {}
-        if not registro:
-            self.detalhe.pack_forget()
-            return
-        self.detalhe.pack(fill='x', pady=(10, 0), before=self.rodapé)
-        self.info.configure(text=f"{codigo}   ·   {registro['forma']} em {data_br(registro['data'])}")
+        if registro:
+            situação = linha_status({'enviado': registro['enviado'], 'assinado': 'assinado' in arquivos})
+            self.info.configure(text=f"Recibo {codigo} · {situação}")
+            self.médico_detalhe.configure(text=registro['medico'])
+            self.pagamento_detalhe.configure(text=f"{brl(registro['centavos'])} · {registro['forma']}"
+                                                   f"\nPago em {data_br(registro['data'])}")
+        else:
+            self.info.configure(text='Selecione um recibo para ver os documentos.')
+            self.médico_detalhe.configure(text='')
+            self.pagamento_detalhe.configure(text='')
         for tipo, (etiqueta, salvar, anexar) in self.linhas.items():
             presente = tipo in arquivos
-            situação = ' · arquivado' if presente else ' · pendente' if registro else ''
-            etiqueta.configure(text=DOCUMENTOS[tipo][0] + situação)
+            etiqueta.configure(text=DOCUMENTOS[tipo][0] + (' · arquivado' if presente else ''))
             salvar.configure(state='normal' if presente else 'disabled')
             if anexar:
                 anexar.configure(state='normal' if registro else 'disabled',
                                  text='Substituir' if presente else 'Anexar')
+        assinado = 'assinado' in arquivos
+        self.anexar_assinado.configure(state='normal' if registro else 'disabled',
+                                       text='Substituir PDF assinado' if assinado else 'Anexar PDF assinado')
+        self.validar_assinado.configure(state='normal' if assinado else 'disabled')
         self.preparar.configure(state='normal' if registro else 'disabled')
-        pode_marcar = registro and not registro['enviado'] and 'assinado' not in arquivos
-        self.marcar.configure(state='normal' if pode_marcar else 'disabled')
+        self.marcar.configure(state='normal' if registro and not registro['enviado'] and not assinado else 'disabled')
 
     def janela(self, título):
         janela = tk.Toplevel(self.raiz)
@@ -1058,7 +1290,7 @@ class Aplicativo:
         if messagebox.askyesno('Confirmar envio', 'O e-mail com os dois PDFs já foi enviado?', parent=self.raiz):
             try:
                 self.repo.registrar_envio(codigo)
-                self.recarregar(codigo)
+                self.exibir_registro(codigo, 'Aguardando assinatura')
             except sqlite3.Error as erro:
                 messagebox.showerror('Falha ao registrar envio', str(erro), parent=self.raiz)
 
@@ -1086,7 +1318,7 @@ class Aplicativo:
             return
         try:
             self.repo.anexar(codigo, tipo, arquivo)
-            self.recarregar(codigo)
+            self.exibir_registro(codigo, 'Recibo arquivado' if tipo == 'assinado' else None)
             self.aviso.configure(text='Recibo arquivado. Confira a assinatura no ITI.' if tipo == 'assinado'
                                  else 'Comprovante do pagamento arquivado.')
         except (OSError, ValueError, sqlite3.Error) as erro:
@@ -1751,7 +1983,7 @@ class AssistenteRecibo:
                 self.app.atualizar_atalho_rascunho()
                 self.app.busca.set('')
                 self.app.filtro.set('Todas as situações')
-                self.app.recarregar(codigo)
+                self.app.exibir_registro(codigo)
                 self.app.aviso.configure(text='Recibo emitido. Prepare o envio ao médico no histórico.')
                 return
         except (OSError, ValueError, sqlite3.Error) as erro:

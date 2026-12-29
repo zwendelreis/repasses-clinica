@@ -51,6 +51,19 @@ Cada arquivo pode ter até 20 MB. O valor quitado é confirmado pela clínica
 com base no Pix efetuado. O Pix continua sendo feito no banco da clínica,
 que pode cobrar tarifas conforme o plano. O e-mail é enviado pela clínica.
 
+Central de repasses
+
+A tela principal abre no mês em andamento. As setas navegam pelos meses
+anteriores e retornam até o mês atual. Use Datas específicas para consultar
+um intervalo, inclusive de um único dia. A consulta considera a data do
+pagamento e inclui o primeiro e o último dia selecionados. Os contadores
+mostram a situação dos recibos com pagamento naquele período.
+
+Selecione um recibo na lista para ver seus documentos no painel à direita.
+Use Anexar PDF assinado para guardar o arquivo devolvido pelo médico.
+O recibo passa para Arquivados. Use Validar assinatura no ITI para verificar
+a assinatura do documento. Para ver um comprovante, use Salvar cópia.
+
 Dados e backup
 
 O banco de dados fica em %LOCALAPPDATA%\RepassesClinica\repasses.sqlite3.
