@@ -25,16 +25,20 @@ Fluxo de trabalho
 
 1. Exporte o demonstrativo do período do sistema da clínica.
 2. Abra Novo recibo. Na etapa Relatório, importe o PDF e selecione o
-   demonstrativo do médico. Para um PDF de outro formato, use PDF individual.
-   O resumo do lote fica fora do envio.
+   demonstrativo do médico. A importação lê nome, período, subtotal da coluna
+   MÉDICO e saldo final como valores distintos. O resumo do lote fica fora do
+   envio. Para outro formato, use PDF individual.
 3. Em Dados do recibo, confira o nome, o período e os dados de identificação.
-   Em Pagamento, informe o valor efetivamente pago, a forma e a data.
-   A referência e o comprovante interno são opcionais.
+   Em Pagamento, informe o valor efetivamente pago, a forma e a data. O
+   avanço depende dos campos obrigatórios completos. A referência e o
+   comprovante interno são opcionais.
 4. Em Revisão, confira os dados e clique em Emitir recibo. No histórico,
    selecione o recibo e clique em Preparar envio. Salve os arquivos e copie
    a mensagem. No e-mail da clínica, anexe o demonstrativo individual e
    o recibo para assinatura. Depois, use Marcar como enviado.
-5. O médico assina o recibo pelo Gov.br e responde ao e-mail com o PDF.
+5. O médico acessa https://www.gov.br/pt-br/servicos/assinatura-eletronica
+   e toca em Iniciar. Pelo app gov.br, pode escolher Assinar documentos
+   digitalmente. Ele assina apenas o recibo e responde ao e-mail com o PDF.
    Anexe a resposta ao registro. Use Validar assinatura para abrir o ITI.
 
 Cada arquivo pode ter até 20 MB. O valor quitado é confirmado pela clínica
