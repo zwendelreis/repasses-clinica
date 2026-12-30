@@ -11,6 +11,27 @@ import tkinter as tk
 from pypdf import PdfReader
 
 
+def verificar_linhas_pdf(módulo, filtros):
+    nome_longo = 'NOME EXTENSO COM MUITAS LETRAS PARA CONFERIR QUEBRA DE LINHA NO PDF'
+    dados = dict(data=filtros.início.isoformat(), medico=nome_longo, forma='Transferência bancária',
+                 centavos=10000, situação=1, id='000000000001')
+    resumo = ({dados['data']: 20000}, {'Transferência bancária': (2, 20000)}, {1: (2, 20000)})
+    pdf = módulo['gerar_pdf_relatorio']('Promed Teste', filtros, resumo, 'Evolução no período',
+                                       (dados, {**dados, 'medico': 'Outro Médico', 'id': '000000000002'}))
+    detalhe = PdfReader(BytesIO(pdf)).pages[1]
+    bases_texto, divisores = [], []
+    for operandos, operador in detalhe.get_contents().operations:
+        if operador == b'Tm' and float(operandos[5]) <= 476:
+            bases_texto.append(float(operandos[5]))
+        if operador == b'm' and float(operandos[0]) == 30:
+            divisores.append(float(operandos[1]))
+    assert len(divisores) == 2
+    assert len(set(bases_texto)) >= 3
+    for divisor in divisores:
+        assert all(not -3 <= divisor - base <= 8 for base in bases_texto), (bases_texto, divisores)
+    assert 'Outro Médico' in detalhe.extract_text()
+
+
 def teste():
     módulo = runpy.run_path('RepassesClinica.pyw')
     pdf = Path('demonstracao/demonstrativo.pdf').read_bytes()
@@ -75,6 +96,7 @@ def teste():
             assert 'Assinatura pendente' in páginas[1].extract_text()
             assert códigos[0] in páginas[1].extract_text()
             assert códigos[1] not in páginas[1].extract_text()
+            verificar_linhas_pdf(módulo, tela.filtros)
             tela.fechar()
             mês = date(2025, 12, 1)
             for médico, cpf, valor in (

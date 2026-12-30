@@ -1304,6 +1304,40 @@ def serializar_pdf(objetos):
     return pdf.getvalue()
 
 
+def linhas_coluna_pdf(valor, largura):
+    # Larguras horizontais da fonte Helvetica regular, em milésimos de ponto.
+    alfabeto = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
+    métricas = (667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833,
+                722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611,
+                556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833,
+                556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500)
+    unidades = dict(zip(alfabeto, métricas))
+    unidades.update(dict.fromkeys('0123456789', 556))
+    unidades.update({' ': 278, '.': 278, '-': 333, ',': 278, '/': 278})
+
+    def medir(texto):
+        return 9 * sum(unidades.get(letra, 1000) for letra in texto) / 1000
+
+    linhas, atual = [], ''
+    for palavra in valor.split():
+        proposta = ' '.join(filter(None, (atual, palavra)))
+        if medir(proposta) <= largura:
+            atual = proposta
+            continue
+        if atual:
+            linhas.append(atual)
+        while medir(palavra) > largura:
+            limite = 1
+            while medir(palavra[:limite + 1]) <= largura:
+                limite += 1
+            linhas.append(palavra[:limite])
+            palavra = palavra[limite:]
+        atual = palavra
+    if atual:
+        linhas.append(atual)
+    return linhas or ['']
+
+
 def gerar_pdf_relatorio(clínica, filtros, resumo, modo, registros):
     páginas = []
     azul, cinza = '0.08 0.24 0.60', '0.25 0.32 0.44'
@@ -1359,9 +1393,10 @@ def gerar_pdf_relatorio(clínica, filtros, resumo, modo, registros):
 
     y = 0
     for item in registros:
-        nome = textwrap.wrap(item['medico'], 38) or ['']
-        pagamento = textwrap.wrap(item['forma'], 25) or ['']
-        altura = 12 * max(len(nome), len(pagamento)) + 7
+        nome = linhas_coluna_pdf(item['medico'], 330 - 119 - 12)
+        pagamento = linhas_coluna_pdf(item['forma'], 470 - 330 - 12)
+        linhas_na_linha = max(len(nome), len(pagamento))
+        altura = 12 * linhas_na_linha + 7
         if y - altura < 46:
             linhas = iniciar_detalhe()
             páginas.append(linhas)
@@ -1379,8 +1414,9 @@ def gerar_pdf_relatorio(clínica, filtros, resumo, modo, registros):
         texto(brl(item['centavos']), 470, y, 9)
         texto(RÓTULOS_ASSINATURA[item['situação']], 575, y, 9)
         texto(item['id'], 704, y, 9)
+        separador = y - 12 * (linhas_na_linha - 1) - 6
+        linhas.append(f'0.85 0.88 0.93 RG 30 {separador} m 808 {separador} l S')
         y -= altura
-        linhas.append(f'0.85 0.88 0.93 RG 30 {y+5} m 808 {y+5} l S')
     total_páginas = len(páginas)
     referências = ' '.join(f'{5 + 2 * índice} 0 R' for índice in range(total_páginas))
     objetos = ['<< /Type /Catalog /Pages 2 0 R >>',
