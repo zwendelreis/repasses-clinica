@@ -2029,9 +2029,9 @@ class Repositorio:
     def médicos_no_mês(self, mês, página, busca=''):
         início, fim = limites_mês(mês)
         consulta = '''
-            SELECT MIN(medico) AS médico, cpf, COUNT(*) AS recibos, SUM(centavos) AS centavos
+            SELECT MIN(medico) AS médico, MIN(cpf) AS cpf, COUNT(*) AS recibos, SUM(centavos) AS centavos
             FROM repasse WHERE data BETWEEN ? AND ? AND instr(dobrar_caixa(medico), ?) > 0
-            GROUP BY cpf
+            GROUP BY dobrar_caixa(medico), replace(replace(replace(replace(cpf, '.', ''), '-', ''), '/', ''), ' ', '')
         '''
         valores = (início.isoformat(), fim.isoformat(), busca.casefold())
         total = self.db.execute(f'SELECT COUNT(*) FROM ({consulta})', valores).fetchone()[0]

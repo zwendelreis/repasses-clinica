@@ -76,6 +76,28 @@ def teste():
             assert códigos[0] in páginas[1].extract_text()
             assert códigos[1] not in páginas[1].extract_text()
             tela.fechar()
+            mês = date(2025, 12, 1)
+            for médico, cpf, valor in (
+                    ('Dra. Teste A', '123.456.789-09', '100,00'),
+                    ('Dr. Teste B', '123.456.789-09', '200,00'),
+                    ('dra. teste a', '12345678909', '300,00'),
+                    ('Dra. Teste A', '123.456.789-00', '500,00')):
+                repo.cadastrar({**dados, 'data': data_campo(mês), 'medico': médico, 'cpf': cpf,
+                                'valor': valor}, pdf, None)
+            mensal = módulo['ResumoMensal'](app, mês)
+            raiz.update()
+            assert mensal.total.cget('text') == 'R$ 1.100,00'
+            itens = [tuple(map(str, mensal.médicos.item(item, 'values')))
+                     for item in mensal.médicos.get_children()]
+            assert itens == [
+                ('Dra. Teste A', '1', 'R$ 500,00'),
+                ('Dra. Teste A', '2', 'R$ 400,00'),
+                ('Dr. Teste B', '1', 'R$ 200,00'),
+            ], itens
+            mensal.busca.set('TESTE B')
+            mensal.listar_médicos()
+            assert len(mensal.médicos.get_children()) == 1
+            mensal.janela.destroy()
             app.consultar_datas()
             raiz.update()
             diálogo = next(filho for filho in raiz.winfo_children() if isinstance(filho, tk.Toplevel))
@@ -93,4 +115,4 @@ def teste():
 
 if __name__ == '__main__':
     teste()
-    print('Filtros conjuntos, limites inclusivos, calendário, totais e PDF verificados.')
+    print('Filtros conjuntos, calendário, PDF e totais mensais por médico verificados.')
