@@ -18,9 +18,10 @@ com Python 3.10 ou superior e suporte a Tcl/Tk instalados.
 
 Identidade da clínica
 
-Em Identidade da clínica, informe o nome, CNPJ e local do pagamento.
-Selecione o logo em PNG. A identidade entra nos próximos recibos e fica
-guardada no banco local, junto com o histórico.
+O aplicativo já vem com a marca da Promed Especialidades Médicas, o CNPJ
+04.790.927/0001-23 e Guanambi - BA. Esses dados entram nos novos recibos.
+Use Identidade da clínica para conferir ou alterar o cadastro e a marca.
+Dados personalizados do cadastro local continuam sendo usados.
 
 Fluxo de trabalho
 

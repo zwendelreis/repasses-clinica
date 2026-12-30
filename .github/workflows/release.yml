@@ -116,3 +116,55 @@ jobs:
           fi
           gh release create "$VERSAO" --target "$GITHUB_SHA" --latest --generate-notes \
             repasses-atualizacao.zip Repasses-da-Clinica-Windows.zip Repasses-da-Clinica-Instalador.exe
+
+  testar-atualizacao:
+    needs: publicar
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Atualizar o aplicativo instalado ao abrir
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content VERSION -Raw).Trim()
+          $folder = Join-Path $env:RUNNER_TEMP 'Repasses versão anterior'
+          $installer = Join-Path $env:RUNNER_TEMP 'repasses-v1.4.1.exe'
+          $url = 'https://github.com/zwendelreis/repasses-clinica/releases/download/v1.4.1/Repasses-da-Clinica-Instalador.exe'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $setup = Start-Process -FilePath $installer -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOTASKS', "/DIR=`"$folder`""
+          ) -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Falha na instalação anterior: $($setup.ExitCode)" }
+
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Perfil de teste do Repasses'
+          $cached = Join-Path $env:LOCALAPPDATA "RepassesClinica\versoes\$version.pyw"
+          $exe = Join-Path $folder 'RepassesClinica.exe'
+          $expectedBlob = git rev-parse HEAD:RepassesClinica.pyw
+          $opened = $false
+          # Se o download ultrapassar a espera da abertura, a próxima abertura usa a cópia local.
+          foreach ($attempt in 1..2) {
+            $app = Start-Process -FilePath $exe -PassThru
+            try {
+              $limit = (Get-Date).AddSeconds(40)
+              do {
+                Start-Sleep -Milliseconds 350
+                $app.Refresh()
+                if ($app.HasExited) { throw "O aplicativo encerrou com código $($app.ExitCode)" }
+                if ($app.MainWindowTitle -eq "Repasses da clínica $version") {
+                  $opened = $true
+                  break
+                }
+                if ($app.MainWindowTitle -eq 'Repasses da clínica v1.4.1' -and (Test-Path $cached)) {
+                  break
+                }
+              } while ((Get-Date) -lt $limit)
+            } finally {
+              if (!$app.HasExited -and (!$app.CloseMainWindow() -or !$app.WaitForExit(10000))) {
+                Stop-Process -Id $app.Id -Force
+              }
+            }
+            if ($opened) { break }
+          }
+          if (!$opened -or !(Test-Path $cached) -or (git hash-object --no-filters $cached) -ne $expectedBlob) {
+            throw "A instalação v1.4.1 não abriu a versão $version pelo atualizador."
+          }
