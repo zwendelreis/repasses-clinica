@@ -35,10 +35,12 @@ FONTE_LEITOR = (
     'pypdf-6.21.4-py3-none-any.whl'
 )
 SHA_LEITOR = '33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c'
-CENTRAL = {'fundo': '#111827', 'nav': '#0D1525', 'painel': '#1A263A',
-           'campo': '#131E30', 'borda': '#334763', 'verde': '#86DAC1',
-           'seleção': '#263B60', 'texto': '#F6F8FF', 'suave': '#AFBED6', 'azul': '#AAC2FF',
-           'marinho': '#14254E', 'erro': '#FFB8BF'}
+CENTRAL = {
+    'fundo': '#0C1527', 'nav': '#081122', 'painel': '#142139', 'campo': '#0D192E',
+    'linhas': '#172641', 'borda': '#293C5C', 'seleção': '#243D67', 'azul': '#A1BEFF',
+    'primário': '#2F55C5', 'hover': '#3D63D5', 'texto': '#F3F6FC', 'suave': '#ABBBD4',
+    'branco': '#FFFFFF', 'verde': '#82DEC7', 'âmbar': '#F1CD84', 'erro': '#FFB5BE',
+}
 PERFIL_PROMED = {
     'clinica': 'Promed Especialidades Médicas',
     'cnpj': '04.790.927/0001-23',
@@ -1512,9 +1514,40 @@ def linha_status(repasse):
     return 'Pronto para envio'
 
 
+def marca_clara(raiz, original, região, passo):
+    # Use o próprio desenho da Promed como máscara para a variante da interface.
+    # O PNG do perfil continua servindo para a impressão no papel branco.
+    imagem = tk.PhotoImage(master=raiz)
+    imagem.tk.call(str(imagem), 'copy', str(original), '-from', *região, '-subsample', passo, passo)
+    largura, altura, cores = logo_rgb(imagem)
+    fundo = bytes.fromhex(CENTRAL['nav'][1:])
+    cinzas = [bytes(cor + (255 - cor) * max(0, 247 - tom) // 247 for cor in fundo)
+              for tom in range(256)]
+    pixels = b''.join(cinzas[min(cores[i:i+3])] for i in range(0, len(cores), 3))
+    return tk.PhotoImage(master=raiz, data=f'P6\n{largura} {altura}\n255\n'.encode() + pixels, format='ppm')
+
+
+def superfície(raiz, cor, contorno, raio):
+    tamanho = 2 * raio + 3
+    desenho = tk.PhotoImage(master=raiz, width=tamanho, height=tamanho)
+
+    def camada(tom, margem):
+        limite = tamanho - margem
+        curva = raio - margem
+        for y in range(margem, limite):
+            distância = max(margem + curva - y - 0.5, y - (limite - curva) + 0.5, 0)
+            canto = margem + max(0, round(curva - max(0, curva**2 - distância**2)**0.5))
+            desenho.put(tom, to=(canto, y, tamanho - canto, y + 1))
+
+    camada(contorno, 0)
+    camada(cor, 1)
+    return desenho
+
+
 def tema(raiz):
     raiz.configure(background=CENTRAL['fundo'])
     família = 'Segoe UI' if os.name == 'nt' else 'TkDefaultFont'
+    destaque = 'Segoe UI Semibold' if os.name == 'nt' else família
     estilo = ttk.Style(raiz)
     estilo.theme_use('clam')
     estilo.configure('.', font=(família, 10), background=CENTRAL['fundo'],
@@ -1523,36 +1556,50 @@ def tema(raiz):
                      troughcolor=CENTRAL['nav'], focuscolor=CENTRAL['azul'])
     estilo.configure('TFrame', background=CENTRAL['fundo'])
     estilo.configure('Card.TFrame', background=CENTRAL['painel'])
+    estilo.configure('Logo.TLabel', background=CENTRAL['branco'])
+    # A imagem de borda se estica com o layout, sem redimensionar os cantos.
+    painel = superfície(raiz, CENTRAL['painel'], CENTRAL['borda'], 12)
+    estilo.element_create('Promed.panel', 'image', painel, border=13, sticky='nsew')
+    estilo.layout('Surface.TFrame', [('Promed.panel', {'sticky': 'nsew'})])
+    estilo.configure('Surface.TFrame', background=CENTRAL['painel'])
+    primário = superfície(raiz, CENTRAL['primário'], CENTRAL['primário'], 8)
+    hover = superfície(raiz, CENTRAL['hover'], CENTRAL['hover'], 8)
+    foco = superfície(raiz, CENTRAL['primário'], CENTRAL['azul'], 8)
+    bloqueado = superfície(raiz, CENTRAL['campo'], CENTRAL['borda'], 8)
+    raiz.imagens_tema = (painel, primário, hover, foco, bloqueado)
+    estilo.element_create('Promed.button', 'image', primário, ('disabled', bloqueado),
+                          ('focus', foco), ('active', hover), border=9, sticky='nsew')
+    estilo.layout('Primary.TButton', [('Promed.button', {'sticky': 'nsew', 'children': [
+        ('Button.padding', {'sticky': 'nsew', 'children': [('Button.label', {'sticky': 'nsew'})]})
+    ]})])
+    estilo.layout('Central.Primary.TButton', estilo.layout('Primary.TButton'))
     estilo.configure('Inset.TFrame', background=CENTRAL['campo'], relief='solid', borderwidth=1)
     estilo.configure('TLabel', background=CENTRAL['fundo'])
     for nome, fundo, cor, tamanho, peso in (
-        ('Brand', 'nav', 'texto', 18, 'bold'),
+        ('Brand', 'nav', 'texto', 20, 'bold'),
         ('BrandNote', 'nav', 'suave', 10, 'normal'),
         ('StepText', 'painel', 'suave', 10, 'normal'),
         ('StepDone', 'painel', 'verde', 10, 'bold'),
         ('StepFocus', 'seleção', 'azul', 10, 'bold'),
-        ('Section', 'painel', 'texto', 16, 'bold'),
+        ('Section', 'painel', 'texto', 17, 'bold'),
         ('Card', 'painel', 'texto', 10, 'normal'),
         ('Quiet', 'painel', 'suave', 10, 'normal'),
         ('SummaryTitle', 'painel', 'texto', 13, 'bold'),
         ('SummaryValue', 'painel', 'texto', 11, 'bold'),
-        ('Total', 'painel', 'azul', 24, 'bold'),
+        ('Total', 'painel', 'texto', 27, 'bold'),
         ('Error', 'painel', 'erro', 10, 'normal'),
         ('Inset', 'campo', 'texto', 11, 'bold'),
         ('InsetNote', 'campo', 'suave', 10, 'normal'),
     ):
         estilo.configure(f'{nome}.TLabel', background=CENTRAL[fundo],
-                         foreground=CENTRAL[cor], font=(família, tamanho, peso))
+                         foreground=CENTRAL[cor], font=(destaque if peso == 'bold' else família, tamanho, peso))
     estilo.configure('TButton', background=CENTRAL['seleção'], foreground=CENTRAL['texto'],
                      padding=(12, 8), relief='flat')
     estilo.map('TButton', background=[('disabled', CENTRAL['nav']), ('active', '#354B70')],
                foreground=[('disabled', CENTRAL['suave'])])
-    estilo.configure('Primary.TButton', background=CENTRAL['azul'], foreground=CENTRAL['marinho'],
-                     bordercolor=CENTRAL['azul'], padding=(14, 9))
-    estilo.map('Primary.TButton',
-               background=[('disabled', CENTRAL['nav']), ('active', '#BCD0FF')],
-               foreground=[('disabled', CENTRAL['suave'])],
-               bordercolor=[('disabled', CENTRAL['borda']), ('focus', CENTRAL['azul'])])
+    estilo.configure('Primary.TButton', foreground=CENTRAL['branco'], font=(destaque, 10, 'bold'),
+                     padding=(15, 9))
+    estilo.map('Primary.TButton', foreground=[('disabled', CENTRAL['suave'])])
     estilo.configure('Quiet.TButton', background=CENTRAL['fundo'], foreground=CENTRAL['suave'])
     for campo in ('TEntry', 'TCombobox'):
         valores = dict(padding=7, fieldbackground=CENTRAL['campo'], background=CENTRAL['seleção'],
@@ -1575,41 +1622,50 @@ def tema(raiz):
     estilo.configure('Central.Nav.TFrame', background=CENTRAL['nav'])
     estilo.configure('Central.Card.TFrame', background=CENTRAL['painel'])
     for nome, fundo, cor, tipo, negrito in (
-        ('Brand', 'nav', 'texto', 12, True), ('NavFocus', 'seleção', 'azul', 10, True),
-        ('NavQuiet', 'nav', 'suave', 9, False), ('Hero', 'fundo', 'texto', 25, True),
+        ('Brand', 'nav', 'texto', 12, True), ('NavFocus', 'seleção', 'texto', 11, True),
+        ('NavQuiet', 'nav', 'suave', 9, False), ('Hero', 'fundo', 'texto', 29, True),
         ('Hint', 'fundo', 'suave', 10, False), ('Section', 'painel', 'texto', 14, True),
-        ('Metric', 'painel', 'texto', 18, True), ('Quiet', 'painel', 'suave', 9, False),
+        ('Metric', 'painel', 'texto', 26, True), ('Quiet', 'painel', 'suave', 9, False),
+        ('Value', 'painel', 'texto', 22, True), ('Document', 'painel', 'texto', 10, True),
+        ('Blue', 'campo', 'azul', 9, True), ('Amber', 'campo', 'âmbar', 9, True),
+        ('Green', 'campo', 'verde', 9, True),
         ('Card', 'painel', 'texto', 10, False), ('Tag', 'seleção', 'azul', 9, True),
         ('Error', 'painel', 'erro', 10, False),
     ):
         estilo.configure(f'Central.{nome}.TLabel', background=CENTRAL[fundo],
-                         foreground=CENTRAL[cor], font=(família, tipo, 'bold' if negrito else 'normal'))
+                         foreground=CENTRAL[cor],
+                         font=(destaque if negrito else família, tipo, 'bold' if negrito else 'normal'))
     for nome, fundo, cor, preenchimento in (
         ('Central.TButton', 'seleção', 'texto', (9, 5)),
         ('Central.Small.TButton', 'painel', 'azul', (5, 4)),
-        ('Central.Nav.TButton', 'nav', 'texto', (6, 6)),
-        ('Central.Primary.TButton', 'azul', 'marinho', (12, 7)),
+        ('Central.Nav.TButton', 'nav', 'suave', (10, 8)),
+        ('Central.Primary.TButton', 'primário', 'branco', (15, 8)),
     ):
         estilo.configure(nome, background=CENTRAL[fundo], foreground=CENTRAL[cor],
                          bordercolor=CENTRAL['borda'], padding=preenchimento, focuscolor=CENTRAL['azul'])
         estilo.map(nome, background=[('disabled', CENTRAL['nav']),
                                      ('active', '#BCD0FF' if nome == 'Central.Primary.TButton' else '#354B70')],
                    foreground=[('disabled', CENTRAL['suave'])])
+    estilo.configure('Central.Primary.TButton', font=(destaque, 10, 'bold'))
     estilo.configure('Central.TEntry', fieldbackground=CENTRAL['nav'], foreground=CENTRAL['texto'],
                      insertcolor=CENTRAL['texto'], bordercolor=CENTRAL['borda'])
     estilo.configure('Central.TRadiobutton', background=CENTRAL['painel'], foreground=CENTRAL['suave'],
-                     indicatorbackground=CENTRAL['nav'], indicatorforeground=CENTRAL['azul'], padding=(2, 3))
+                     indicatorbackground=CENTRAL['campo'], indicatorforeground=CENTRAL['azul'], padding=(3, 4))
     estilo.map('Central.TRadiobutton', foreground=[('selected', CENTRAL['azul'])],
                background=[('active', CENTRAL['seleção'])])
     estilo.configure('Central.Treeview', fieldbackground=CENTRAL['painel'], background=CENTRAL['painel'],
-                     foreground=CENTRAL['texto'], bordercolor=CENTRAL['borda'], rowheight=33)
-    estilo.configure('Central.Treeview.Heading', background=CENTRAL['seleção'], foreground=CENTRAL['texto'],
-                     padding=(4, 6))
+                     foreground=CENTRAL['texto'], bordercolor=CENTRAL['borda'], rowheight=39)
+    estilo.configure('Central.Treeview.Heading', background=CENTRAL['campo'], foreground=CENTRAL['suave'],
+                     font=(destaque, 9, 'bold'), padding=(6, 8), relief='flat')
     estilo.map('Central.Treeview', background=[('selected', CENTRAL['seleção'])],
                foreground=[('selected', CENTRAL['texto'])])
     estilo.map('Central.Treeview.Heading', background=[('active', CENTRAL['seleção'])])
-    estilo.configure('Central.Vertical.TScrollbar', background=CENTRAL['seleção'], troughcolor=CENTRAL['painel'],
+    estilo.configure('Central.Vertical.TScrollbar', background=CENTRAL['seleção'], troughcolor=CENTRAL['campo'],
+                     lightcolor=CENTRAL['seleção'], darkcolor=CENTRAL['seleção'], arrowsize=11,
                      bordercolor=CENTRAL['borda'], arrowcolor=CENTRAL['suave'])
+    estilo.map('Central.Vertical.TScrollbar',
+               background=[('disabled', CENTRAL['campo']), ('active', CENTRAL['seleção'])],
+               arrowcolor=[('disabled', CENTRAL['campo'])])
 
 
 class Aplicativo:
@@ -1632,36 +1688,39 @@ class Aplicativo:
         self.reiniciar = reiniciar
         self.fila_atualização = Queue()
         raiz.title(' '.join(filter(None, ('Repasses da clínica', self.versão))))
-        raiz.geometry('1280x800')
-        raiz.minsize(980, 710)
+        largura = min(1340, raiz.winfo_screenwidth() - 40)
+        altura = min(806, raiz.winfo_screenheight() - 76)
+        raiz.geometry(f'{largura}x{altura}')
+        raiz.minsize(1010, 650)
         tema(raiz)
         raiz.configure(background=CENTRAL['fundo'])
         self.mês = date.today().replace(day=1)
         self.intervalo = None
         self.histórico_completo = False
 
-        barra = ttk.Frame(raiz, style='Central.Nav.TFrame', padding=(15, 19), width=183)
+        barra = ttk.Frame(raiz, style='Central.Nav.TFrame', padding=(17, 20), width=206)
         barra.pack(side='left', fill='y')
         barra.pack_propagate(False)
-        self.marca = tk.Label(barra, text='P', font=('TkDefaultFont', 17, 'bold'), width=2,
-                              background=CENTRAL['azul'], foreground=CENTRAL['marinho'])
-        self.marca.pack(anchor='w')
+        self.marca = ttk.Label(barra, style='Central.Brand.TLabel')
+        self.marca.pack(anchor='w', pady=(2, 13))
         self.título = ttk.Label(barra, text='Repasses da clínica', style='Central.Brand.TLabel',
-                                wraplength=151, justify='left')
-        self.título.pack(anchor='w', pady=(8, 22))
+                                wraplength=168, justify='left')
+        self.título.pack(anchor='w', pady=(0, 17))
+        tk.Frame(barra, background=CENTRAL['borda'], height=1).pack(fill='x', pady=(0, 14))
         ttk.Label(barra, text='Repasses', style='Central.NavFocus.TLabel',
-                  padding=(9, 8)).pack(fill='x', pady=(0, 5))
+                  padding=(10, 9)).pack(fill='x', pady=(0, 4))
         ttk.Button(barra, text='Identidade da clínica', style='Central.Nav.TButton',
                    command=self.editar_perfil).pack(fill='x', pady=2)
         ttk.Button(barra, text='Dados e backup', style='Central.Nav.TButton',
                    command=self.dados_e_backup).pack(fill='x', pady=2)
         atualização = ttk.Frame(barra, style='Central.Nav.TFrame')
-        atualização.pack(fill='x', pady=(22, 0))
+        atualização.pack(side='bottom', fill='x')
+        tk.Frame(atualização, background=CENTRAL['borda'], height=1).pack(fill='x', pady=(0, 10))
         if self.versão:
             ttk.Label(atualização, text=f'Versão {self.versão}', style='Central.NavQuiet.TLabel').pack(anchor='w')
         if self.consultar_versão:
             self.status_atualização = ttk.Label(atualização, style='Central.NavQuiet.TLabel',
-                                                 wraplength=148, justify='left')
+                                                 wraplength=170, justify='left')
             self.status_atualização.pack(anchor='w', pady=(4, 4))
             self.botão_atualização = ttk.Button(atualização, text='Verificar atualização',
                                                  style='Central.Nav.TButton', command=self.verificar_atualização)
@@ -1669,22 +1728,20 @@ class Aplicativo:
             raiz.after_idle(self.verificar_atualização)
         elif self.versão:
             ttk.Label(atualização, text='Instale o novo inicializador para acompanhar as atualizações aqui.',
-                      style='Central.NavQuiet.TLabel', wraplength=148, justify='left').pack(anchor='w', pady=(4, 0))
+                      style='Central.NavQuiet.TLabel', wraplength=170, justify='left').pack(anchor='w', pady=(4, 0))
 
-        base = ttk.Frame(raiz, padding=(19, 15), style='Central.TFrame')
+        base = ttk.Frame(raiz, padding=(21, 16), style='Central.TFrame')
         base.pack(fill='both', expand=True)
         topo = ttk.Frame(base, style='Central.TFrame')
         topo.pack(fill='x', pady=(0, 12))
         título = ttk.Frame(topo, style='Central.TFrame')
         título.pack(side='left')
         ttk.Label(título, text='Central de repasses', style='Central.Hero.TLabel').pack(anchor='w')
-        ttk.Label(título, text='Consulte pagamentos e acompanhe a devolução dos recibos.',
-                  style='Central.Hint.TLabel').pack(anchor='w')
         self.botão_recibo = ttk.Button(topo, text='Novo recibo', command=self.novo,
                                       style='Central.Primary.TButton')
         self.botão_recibo.pack(side='right', anchor='n', pady=(5, 0))
 
-        período = ttk.Frame(base, style='Central.Card.TFrame', padding=(10, 8))
+        período = ttk.Frame(base, style='Surface.TFrame', padding=(11, 8))
         período.pack(fill='x', pady=(0, 10))
         self.anterior_mês = ttk.Button(período, text='‹', width=3, style='Central.TButton',
                                       command=lambda: self.navegar_mês(-1))
@@ -1708,14 +1765,16 @@ class Aplicativo:
         painéis = ttk.Frame(base, style='Central.TFrame')
         painéis.pack(fill='x', pady=(0, 10))
         self.indicadores = {}
-        for índice, (situação, rótulo) in enumerate(zip(SITUACOES,
-                ('Prontos para envio', 'Aguardando assinatura', 'Arquivados no período'))):
+        for índice, (situação, rótulo, cor) in enumerate(zip(
+                SITUACOES, ('Prontos para envio', 'Aguardando assinatura', 'Arquivados'),
+                ('azul', 'âmbar', 'verde'))):
             painéis.columnconfigure(índice, weight=1, uniform='indicador')
-            cartão = ttk.Frame(painéis, style='Central.Card.TFrame', padding=(10, 5))
-            cartão.grid(row=0, column=índice, sticky='ew', padx=(0, 7 if índice < 2 else 0))
-            ttk.Label(cartão, text=rótulo, style='Central.Quiet.TLabel').pack(anchor='w')
+            cartão = ttk.Frame(painéis, style='Surface.TFrame', padding=(13, 8))
+            cartão.grid(row=0, column=índice, sticky='ew', padx=(0, 9 if índice < 2 else 0))
+            tk.Frame(cartão, width=3, background=CENTRAL[cor]).pack(side='left', fill='y', padx=(0, 11), pady=4)
             valor = ttk.Label(cartão, style='Central.Metric.TLabel')
             valor.pack(anchor='w')
+            ttk.Label(cartão, text=rótulo, style='Central.Quiet.TLabel').pack(anchor='w', pady=(0, 2))
             self.indicadores[situação] = valor
 
         self.rodapé = ttk.Frame(base, style='Central.TFrame')
@@ -1727,11 +1786,11 @@ class Aplicativo:
 
         corpo = ttk.Frame(base, style='Central.TFrame')
         corpo.pack(fill='both', expand=True)
-        corpo.columnconfigure(0, weight=7, minsize=416)
-        corpo.columnconfigure(1, weight=4, minsize=294)
+        corpo.columnconfigure(0, weight=7, minsize=404)
+        corpo.columnconfigure(1, weight=4, minsize=307)
         corpo.rowconfigure(0, weight=1)
-        lista = ttk.Frame(corpo, style='Central.Card.TFrame', padding=11)
-        lista.grid(row=0, column=0, sticky='nsew', padx=(0, 7))
+        lista = ttk.Frame(corpo, style='Surface.TFrame', padding=12)
+        lista.grid(row=0, column=0, sticky='nsew', padx=(0, 9))
         cabeçalho_lista = ttk.Frame(lista, style='Central.Card.TFrame')
         cabeçalho_lista.pack(fill='x')
         self.título_lista = ttk.Label(cabeçalho_lista, text='Recibos do período', style='Central.Section.TLabel')
@@ -1748,7 +1807,7 @@ class Aplicativo:
         filtros = ttk.Frame(lista, style='Central.Card.TFrame')
         filtros.pack(fill='x', pady=(3, 6))
         for situação, legenda in zip(('Todas as situações', *SITUACOES),
-                                     ('Todos', 'Prontos', 'Aguardando assinatura', 'Arquivados')):
+                                     ('Todos', 'Prontos', 'Em assinatura', 'Arquivados')):
             ttk.Radiobutton(filtros, text=legenda, value=situação, variable=self.filtro,
                             style='Central.TRadiobutton').pack(side='left', padx=(0, 3))
 
@@ -1760,48 +1819,76 @@ class Aplicativo:
         self.lista = ttk.Treeview(tabela, columns=colunas, show='headings', selectmode='browse',
                                   height=3, style='Central.Treeview')
         for chave, rótulo, largura, mínima in (
-            ('medico', 'Médico', 173, 88), ('data', 'Pagamento', 92, 75),
-            ('valor', 'Valor pago', 87, 67), ('situação', 'Situação', 153, 132),
+            ('medico', 'Médico', 170, 75), ('data', 'Pagamento', 99, 91),
+            ('valor', 'Valor pago', 96, 77), ('situação', 'Situação', 122, 98),
         ):
             self.lista.heading(chave, text=rótulo)
             self.lista.column(chave, width=largura, minwidth=mínima,
-                              stretch=True, anchor='e' if chave == 'valor' else 'w')
+                              stretch=False, anchor='e' if chave == 'valor' else 'w')
         barra_lista = ttk.Scrollbar(tabela, orient='vertical', command=self.lista.yview,
                                      style='Central.Vertical.TScrollbar')
         self.lista.configure(yscrollcommand=barra_lista.set)
         barra_lista.pack(side='right', fill='y')
         self.lista.pack(side='left', fill='both', expand=True)
+        self.lista.tag_configure('alternada', background=CENTRAL['linhas'])
         self.lista.bind('<<TreeviewSelect>>', self.atualizar_detalhe)
+        self.lista.bind('<Configure>', self.ajustar_colunas)
 
-        self.detalhe = ttk.Frame(corpo, style='Central.Card.TFrame', padding=(12, 10))
-        self.detalhe.grid(row=0, column=1, sticky='nsew')
+        painel_detalhe = ttk.Frame(corpo, style='Surface.TFrame', padding=1)
+        painel_detalhe.grid(row=0, column=1, sticky='nsew')
+        painel_detalhe.columnconfigure(0, weight=1)
+        painel_detalhe.rowconfigure(0, weight=1)
+        visor = tk.Canvas(painel_detalhe, bg=CENTRAL['painel'], width=0, height=0,
+                          highlightthickness=0, borderwidth=0)
+        visor.grid(row=0, column=0, sticky='nsew', padx=(3, 0), pady=3)
+        barra_detalhe = ttk.Scrollbar(painel_detalhe, orient='vertical', command=visor.yview,
+                                     style='Central.Vertical.TScrollbar')
+        barra_detalhe.grid(row=0, column=1, sticky='ns', padx=(0, 3), pady=4)
+        visor.configure(yscrollcommand=barra_detalhe.set)
+        self.detalhe = ttk.Frame(visor, style='Central.Card.TFrame', padding=(10, 8))
+        conteúdo = visor.create_window((0, 0), window=self.detalhe, anchor='nw')
+        visor.bind('<Configure>', lambda evento: visor.itemconfigure(conteúdo, width=evento.width))
+        self.detalhe.bind('<Configure>', lambda _evento: visor.configure(scrollregion=visor.bbox('all')))
         self.detalhe.columnconfigure(0, weight=1)
-        self.info = ttk.Label(self.detalhe, text='Selecione um recibo para ver os documentos.',
-                              style='Central.Quiet.TLabel', wraplength=275)
-        self.info.grid(row=0, column=0, columnspan=3, sticky='ew', pady=(0, 3))
-        self.médico_detalhe = ttk.Label(self.detalhe, style='Central.Section.TLabel', wraplength=270)
-        self.médico_detalhe.grid(row=1, column=0, columnspan=3, sticky='w')
-        self.pagamento_detalhe = ttk.Label(self.detalhe, style='Central.Quiet.TLabel', wraplength=270)
-        self.pagamento_detalhe.grid(row=2, column=0, columnspan=3, sticky='w', pady=(2, 5))
+        topo_recibo = ttk.Frame(self.detalhe, style='Central.Card.TFrame')
+        topo_recibo.grid(row=0, column=0, columnspan=3, sticky='ew')
+        self.info = ttk.Label(topo_recibo, text='Detalhes do recibo', style='Central.Quiet.TLabel')
+        self.info.pack(side='left')
+        self.situação_detalhe = ttk.Label(topo_recibo, style='Central.Blue.TLabel', padding=(6, 3))
+        self.médico_detalhe = ttk.Label(self.detalhe, style='Central.Section.TLabel', wraplength=275)
+        self.médico_detalhe.grid(row=1, column=0, columnspan=3, sticky='w', pady=(3, 0))
+        pagamento = ttk.Frame(self.detalhe, style='Central.Card.TFrame')
+        pagamento.grid(row=2, column=0, columnspan=3, sticky='ew')
+        self.valor_detalhe = ttk.Label(pagamento, style='Central.Value.TLabel')
+        self.valor_detalhe.pack(anchor='w')
+        self.pagamento_detalhe = ttk.Label(pagamento, style='Central.Quiet.TLabel')
+        self.pagamento_detalhe.pack(anchor='w')
+        documentos = ttk.Frame(self.detalhe, style='Central.Card.TFrame')
+        documentos.grid(row=3, column=0, columnspan=3, sticky='ew', pady=(8, 4))
+        ttk.Separator(documentos).pack(fill='x', pady=(0, 6))
+        ttk.Label(documentos, text='Documentos', style='Central.Document.TLabel').pack(anchor='w')
         self.linhas = {}
-        for linha, (tipo, (rótulo, _)) in enumerate(DOCUMENTOS.items(), 3):
-            etiqueta = ttk.Label(self.detalhe, text=rótulo, style='Central.Card.TLabel', wraplength=215)
+        for linha, (tipo, rótulo) in enumerate(zip(
+                DOCUMENTOS, ('Demonstrativo', 'Recibo original', 'Comprovante', 'Recibo assinado')), 4):
+            etiqueta = ttk.Label(self.detalhe, style='Central.Card.TLabel', wraplength=158)
             etiqueta.grid(row=linha, column=0, sticky='w', pady=1)
-            salvar = ttk.Button(self.detalhe, text='Salvar cópia', style='Central.Small.TButton',
+            salvar = ttk.Button(self.detalhe, text='Salvar', width=0, style='Central.Small.TButton',
                                 command=lambda chave=tipo: self.salvar_cópia(chave))
             salvar.grid(row=linha, column=1, sticky='ew', padx=(5, 0), pady=1)
             anexar = None
             if tipo == 'pix':
-                anexar = ttk.Button(self.detalhe, text='Anexar', style='Central.Small.TButton',
+                anexar = ttk.Button(self.detalhe, text='Anexar', width=0, style='Central.Small.TButton',
                                     command=lambda: self.anexar('pix'))
                 anexar.grid(row=linha, column=2, sticky='ew', padx=(4, 0), pady=1)
-            self.linhas[tipo] = etiqueta, salvar, anexar
-        self.anexar_assinado = ttk.Button(self.detalhe, text='Anexar PDF assinado',
+            self.linhas[tipo] = etiqueta, salvar, anexar, rótulo
+        rodapé_detalhe = ttk.Frame(painel_detalhe, style='Central.Card.TFrame')
+        rodapé_detalhe.grid(row=1, column=0, columnspan=2, sticky='ew', padx=12, pady=(2, 10))
+        self.anexar_assinado = ttk.Button(rodapé_detalhe, text='Anexar PDF assinado',
                                            style='Central.Primary.TButton',
                                            command=lambda: self.anexar('assinado'))
-        self.anexar_assinado.grid(row=7, column=0, columnspan=3, sticky='ew', pady=(7, 4))
+        self.anexar_assinado.pack(fill='x')
         self.ações_envio = ttk.Frame(self.detalhe, style='Central.Card.TFrame')
-        self.ações_envio.grid(row=8, column=0, columnspan=3, sticky='ew')
+        self.ações_envio.grid(row=8, column=0, columnspan=3, sticky='ew', pady=(5, 0))
         self.preparar = ttk.Button(self.ações_envio, text='Preparar envio', style='Central.Small.TButton',
                                    command=self.preparar_envio)
         self.preparar.pack(side='left')
@@ -1812,12 +1899,30 @@ class Aplicativo:
                                             style='Central.Small.TButton', command=self.abrir_validador)
         self.validar_assinado.grid(row=9, column=0, sticky='w', pady=(4, 0))
 
+        def rolar_detalhe(evento):
+            visor.yview_scroll(-1 if evento.delta > 0 or evento.num == 4 else 1, 'units')
+
+        def aceitar_rolagem(widget):
+            widget.bind('<MouseWheel>', rolar_detalhe)
+            widget.bind('<Button-4>', rolar_detalhe)
+            widget.bind('<Button-5>', rolar_detalhe)
+            for filho in widget.winfo_children():
+                aceitar_rolagem(filho)
+
+        aceitar_rolagem(visor)
+
         self.busca.trace_add('write', self.filtrar)
         self.filtro.trace_add('write', self.filtrar)
         self.atualizar_atalho_rascunho()
         self.recarregar()
         self.aplicar_perfil()
         self.raiz.after(100, self.acompanhar_backup)
+
+    def ajustar_colunas(self, evento):
+        data, valor, situação = (94, 81, 101) if evento.width < 490 else (110, 103, 132)
+        médico = max(75, evento.width - data - valor - situação - 4)
+        for coluna, largura in zip(('medico', 'data', 'valor', 'situação'), (médico, data, valor, situação)):
+            self.lista.column(coluna, width=largura)
 
     def período_ativo(self):
         return self.intervalo or limites_mês(self.mês)
@@ -1928,7 +2033,7 @@ class Aplicativo:
         self.recarregar(self.selecionado())
 
     def atualizar_atalho_rascunho(self):
-        self.botão_recibo.configure(text='Continuar rascunho' if self.repo.tem_rascunho() else 'Novo recibo')
+        self.botão_recibo.configure(text='Continuar rascunho' if self.repo.tem_rascunho() else '+  Novo recibo')
 
     def novo(self):
         self.assistente = AssistenteRecibo(self)
@@ -1939,25 +2044,28 @@ class Aplicativo:
         if not re.search(r'[1-9]', self.perfil['cnpj']):
             self.perfil['cnpj'] = PERFIL_PROMED['cnpj']
         self.perfil['logo'] = salvo.get('logo') or LOGO_PROMED
-        self.imagem_logo = None
-        self.logo_recibo = None
-        self.marca.configure(image='', text='P', width=2, background=CENTRAL['azul'])
-        if self.perfil.get('logo'):
-            imagem = tk.PhotoImage(master=self.raiz, data=self.perfil['logo'], format='png')
-            tamanho = max(imagem.width(), imagem.height())
-            self.imagem_logo = imagem.subsample(max(1, (tamanho + 59) // 60))
-            self.logo_recibo = logo_rgb(imagem.subsample(max(1, (tamanho + 460) // 461)))
-            self.marca.configure(image=self.imagem_logo, text='', width=0, background='#FFFFFF')
-        nome = self.perfil.get('clinica')
-        self.título.configure(text='Repasses da clínica' if not nome else nome)
+        imagem = tk.PhotoImage(master=self.raiz, data=self.perfil['logo'], format='png')
+        tamanho = max(imagem.width(), imagem.height())
+        self.imagem_logo = imagem.subsample(max(1, (tamanho + 59) // 60))
+        self.logo_recibo = logo_rgb(imagem.subsample(max(1, (tamanho + 460) // 461)))
+        marca_padrão = self.perfil['logo'] == LOGO_PROMED
+        if marca_padrão:
+            self.marca_barra = marca_clara(self.raiz, imagem, (64, 79, 387, 343), 2)
+            self.marca_assistente = marca_clara(self.raiz, imagem, (144, 80, 302, 239), 4)
+            self.marca.configure(image=self.marca_barra, style='Central.Brand.TLabel', padding=0)
+            self.título.configure(text='Repasses da clínica')
+        else:
+            self.marca_barra = self.marca_assistente = self.imagem_logo
+            self.marca.configure(image=self.imagem_logo, style='Logo.TLabel', padding=4)
+            self.título.configure(text=self.perfil['clinica'])
+        self.estilo_marca_assistente = 'Central.Brand.TLabel' if marca_padrão else 'Logo.TLabel'
 
     def editar_perfil(self):
         janela = self.janela('Identidade da clínica')
+        self.cabeçalho_formulário(janela, 'Identidade da clínica', 'Dados que aparecem nos próximos recibos')
         quadro = ttk.Frame(janela, padding=18)
         quadro.pack(fill='both', expand=True)
         quadro.columnconfigure(0, weight=1)
-        ttk.Label(quadro, text='Dados que aparecem no recibo', font=('TkDefaultFont', 14, 'bold')).grid(
-            row=0, column=0, sticky='w', pady=(0, 12))
         dados = {}
         for linha, (chave, título) in enumerate((DADOS_RECIBO[2], DADOS_RECIBO[3], DADOS_RECIBO[-1])):
             ttk.Label(quadro, text=título).grid(row=2*linha+1, column=0, sticky='w')
@@ -2023,15 +2131,18 @@ class Aplicativo:
         consulta = self.busca.get().strip().casefold()
         filtro = self.filtro.get()
         contagens = dict.fromkeys(SITUACOES, 0)
+        alternar = False
         for repasse in self.repo.listar(None if self.histórico_completo else self.período_ativo()):
             situação = linha_status(repasse)
             contagens[situação] += 1
             índice = f"{repasse['medico']} {repasse['periodo']} {repasse['id']}".casefold()
             if consulta not in índice or (filtro != 'Todas as situações' and situação != filtro):
                 continue
+            situação_curta = ('Pronto', 'Em assinatura', 'Arquivado')[SITUACOES.index(situação)]
             self.lista.insert('', 'end', iid=repasse['id'], values=(
-                repasse['medico'], data_br(repasse['data']), brl(repasse['centavos']), situação
-            ))
+                repasse['medico'], data_br(repasse['data']), brl(repasse['centavos']), situação_curta
+            ), tags=('alternada',) if alternar else ())
+            alternar = not alternar
         for situação, total in contagens.items():
             self.indicadores[situação].configure(text=str(total))
         itens = self.lista.get_children()
@@ -2055,17 +2166,23 @@ class Aplicativo:
         arquivos = self.repo.arquivos(codigo) if registro else {}
         if registro:
             situação = linha_status({'enviado': registro['enviado'], 'assinado': 'assinado' in arquivos})
-            self.info.configure(text=f"Recibo {codigo} · {situação}")
+            self.info.configure(text=f"Recibo {codigo}")
+            cor = dict(zip(SITUACOES, ('Blue', 'Amber', 'Green')))[situação]
+            self.situação_detalhe.configure(text=situação, style=f'Central.{cor}.TLabel')
+            self.situação_detalhe.pack(side='right')
             self.médico_detalhe.configure(text=registro['medico'])
-            self.pagamento_detalhe.configure(text=f"{brl(registro['centavos'])} · {registro['forma']}"
-                                                   f"\nPago em {data_br(registro['data'])}")
+            self.valor_detalhe.configure(text=brl(registro['centavos']))
+            self.pagamento_detalhe.configure(text=f"{registro['forma']}  ·  {data_br(registro['data'])}")
         else:
-            self.info.configure(text='Selecione um recibo para ver os documentos.')
+            self.info.configure(text='Detalhes do recibo')
+            self.situação_detalhe.pack_forget()
             self.médico_detalhe.configure(text='')
-            self.pagamento_detalhe.configure(text='')
-        for tipo, (etiqueta, salvar, anexar) in self.linhas.items():
+            self.valor_detalhe.configure(text='')
+            self.pagamento_detalhe.configure(text='Selecione um recibo para ver os documentos.')
+        for tipo, (etiqueta, salvar, anexar, rótulo) in self.linhas.items():
             presente = tipo in arquivos
-            etiqueta.configure(text=DOCUMENTOS[tipo][0] + (' · arquivado' if presente else ''))
+            etiqueta.configure(text=('✓  ' if presente else '–  ') + rótulo,
+                                style='Central.Card.TLabel' if presente else 'Central.Quiet.TLabel')
             salvar.configure(state='normal' if presente else 'disabled')
             if anexar:
                 anexar.configure(state='normal' if registro else 'disabled',
@@ -2085,13 +2202,24 @@ class Aplicativo:
         janela.grab_set()
         return janela
 
+    def cabeçalho_formulário(self, janela, título, legenda=None):
+        cabeçalho = ttk.Frame(janela, style='Central.Nav.TFrame', padding=(19, 11))
+        cabeçalho.pack(fill='x')
+        ttk.Label(cabeçalho, image=self.marca_assistente, style=self.estilo_marca_assistente,
+                  padding=3).pack(side='left', padx=(0, 12))
+        texto = ttk.Frame(cabeçalho, style='Central.Nav.TFrame')
+        texto.pack(side='left')
+        ttk.Label(texto, text=título, style='Brand.TLabel').pack(anchor='w')
+        if legenda:
+            ttk.Label(texto, text=legenda, style='BrandNote.TLabel').pack(anchor='w')
+
     def preparar_envio(self):
         codigo = self.selecionado()
         repasse = self.repo.repasse(codigo)
         janela = self.janela('Preparar e-mail do repasse')
+        self.cabeçalho_formulário(janela, 'Preparar envio', repasse['medico'])
         quadro = ttk.Frame(janela, padding=18)
         quadro.pack(fill='both', expand=True)
-        ttk.Label(quadro, text='E-mail ao médico', font=('TkDefaultFont', 14, 'bold')).pack(anchor='w')
         ttk.Label(quadro, text='Salve os dois PDFs, copie a mensagem e envie pelo e-mail da clínica.',
                   wraplength=525).pack(anchor='w', pady=(4, 10))
         assinatura = tk.StringVar(janela, value=MÉTODOS_ASSINATURA[0])
@@ -2304,9 +2432,9 @@ class Aplicativo:
 
     def dados_e_backup(self):
         janela = self.janela('Dados e backup')
+        self.cabeçalho_formulário(janela, 'Dados e backup')
         área = ttk.Frame(janela, padding=21)
         área.pack(fill='both', expand=True)
-        ttk.Label(área, text='Backup automático', font=('TkDefaultFont', 14, 'bold')).pack(anchor='w')
         ttk.Label(área, text='A cópia inclui os dados preenchidos, o histórico e os PDFs arquivados.',
                   wraplength=485).pack(anchor='w', pady=(7, 12))
         ttk.Label(área, text='Backup local').pack(anchor='w')
@@ -2347,6 +2475,7 @@ class Aplicativo:
             atualizar_destino()
             self.agendar_backup()
 
+        ttk.Separator(área).pack(fill='x', pady=(3, 9))
         ttk.Label(área, text='Pasta extra (opcional)').pack(anchor='w')
         ttk.Label(área, textvariable=caminho, wraplength=485).pack(anchor='w')
         destinos = ttk.Frame(área)
@@ -2427,10 +2556,10 @@ class AssistenteRecibo:
     def __init__(self, app):
         self.app = app
         self.janela = app.janela('Novo recibo de repasse')
-        largura = min(1040, self.janela.winfo_screenwidth() - 48)
-        altura = min(700, self.janela.winfo_screenheight() - 100)
+        largura = min(1110, self.janela.winfo_screenwidth() - 48)
+        altura = min(734, self.janela.winfo_screenheight() - 88)
         self.janela.geometry(f'{largura}x{altura}')
-        self.janela.minsize(790, 620)
+        self.janela.minsize(830, 620)
         self.janela.protocol('WM_DELETE_WINDOW', self.guardar_e_fechar)
         self.janela.bind('<Escape>', lambda _: self.guardar_e_fechar())
         self.etapa = 0
@@ -2463,15 +2592,8 @@ class AssistenteRecibo:
         )
         self.recuperar_rascunho()
 
-        cabeçalho = ttk.Frame(self.janela, style='Central.Nav.TFrame', padding=(22, 11))
-        cabeçalho.pack(fill='x')
-        tk.Label(cabeçalho, image=app.imagem_logo, background='#FFFFFF',
-                 borderwidth=0, padx=3, pady=3).pack(side='left', padx=(0, 12))
-        título = ttk.Frame(cabeçalho, style='Central.Nav.TFrame')
-        título.pack(side='left')
-        ttk.Label(título, text='Novo recibo de repasse', style='Brand.TLabel').pack(anchor='w')
-        ttk.Label(título, text=app.perfil['clinica'], style='BrandNote.TLabel').pack(anchor='w')
-        trabalho = ttk.Frame(self.janela, padding=(18, 12))
+        app.cabeçalho_formulário(self.janela, 'Novo recibo de repasse', app.perfil['clinica'])
+        trabalho = ttk.Frame(self.janela, padding=(19, 13))
         trabalho.pack(fill='both', expand=True)
         trilha = ttk.Frame(trabalho)
         trilha.pack(fill='x', pady=(0, 12))
@@ -2494,10 +2616,10 @@ class AssistenteRecibo:
         self.avançar.pack(side='right')
         corpo = ttk.Frame(trabalho)
         corpo.pack(fill='both', expand=True)
-        self.contexto = ttk.Frame(corpo, padding=(16, 16), style='Card.TFrame', width=224)
+        self.contexto = ttk.Frame(corpo, padding=(16, 16), style='Surface.TFrame', width=231)
         self.contexto.pack(side='right', fill='y', padx=(11, 0))
         self.contexto.pack_propagate(False)
-        self.cartão = ttk.Frame(corpo, padding=(17, 15), style='Card.TFrame')
+        self.cartão = ttk.Frame(corpo, padding=(18, 15), style='Surface.TFrame')
         self.cartão.pack(side='left', fill='both', expand=True)
         self.mostrar()
         for variável in self.entradas.values():
@@ -2647,7 +2769,8 @@ class AssistenteRecibo:
     def atualizar_contexto(self):
         for item in self.contexto.winfo_children():
             item.destroy()
-        ttk.Label(self.contexto, text='Resumo do recibo', style='SummaryTitle.TLabel').pack(anchor='w', pady=(0, 10))
+        ttk.Label(self.contexto, text='Resumo do recibo', style='SummaryTitle.TLabel').pack(anchor='w', pady=(0, 7))
+        ttk.Separator(self.contexto).pack(fill='x', pady=(0, 6))
         origem = self.página
         if self.etapa == 0:
             origem = self.opções[self.indice] if self.indice is not None else None
