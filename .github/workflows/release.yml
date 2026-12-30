@@ -82,6 +82,10 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: python -u instalador/verificar_volume.py
+      - name: Verificar sincronização offline entre duas instalações
+        timeout-minutes: 3
+        shell: pwsh
+        run: python -u instalador/verificar_sincronizacao.py
       - uses: actions/upload-artifact@v4
         with:
           name: instalador-windows

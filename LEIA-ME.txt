@@ -111,6 +111,39 @@ preserva os registros existentes e recupera o rascunho se não houver um em
 andamento. O programa prepara uma cópia local antes de reiniciar pelo botão
 de atualização.
 
+Sincronização entre dois computadores
+
+1. Atualize os dois computadores. No de casa, use a versão instalada pelo
+   instalador 1.6.0 ou posterior para ter o componente de servidor.
+2. No computador de casa, abra Sincronização e selecione Ativar servidor
+   neste computador. O aplicativo precisa permanecer aberto quando outras
+   instalações precisarem sincronizar. O servidor escuta apenas no próprio
+   computador, em 127.0.0.1:8765.
+3. Configure um endereço HTTPS na rede privada da clínica que encaminhe para
+   127.0.0.1:8765. Por exemplo, se já houver uma rede Tailscale autorizada,
+   o Tailscale Serve pode fazer o encaminhamento interno. Não publique a
+   porta do aplicativo na internet.
+4. No computador da clínica, abra Sincronização, informe o endereço HTTPS
+   privado e a chave gerada em casa, e clique em Conectar a um servidor.
+   Use a área Sincronização para acompanhar o primeiro carregamento.
+
+O computador salva os recibos, demonstrativos, comprovantes e documentos
+assinados localmente. Se a ligação cair, as alterações continuam no disco
+e são enviadas em segundo plano quando o servidor voltar. O rascunho é
+local ao dispositivo até a emissão. As pastas de envio exportadas também
+permanecem na pasta escolhida no próprio computador.
+
+Se dois computadores alterarem o mesmo recibo antes de enviar, o histórico
+mostra a versão que chegou primeiro ao servidor. A outra versão continua
+disponível no computador que a criou, em Sincronização > Revisar versões em
+conflito. Salve os documentos de lá e reanexe o arquivo correto se necessário.
+
+Mantenha uma cópia independente dos dados do servidor. A sincronização
+transporta as mudanças do dia a dia. Em uma recuperação do servidor, a
+identidade e o histórico de sincronização devem ser preservados por meio
+da base completa do computador de casa. Uma cópia mais antiga pode exigir
+reconciliação antes de reconectar os computadores.
+
 Atualizações
 
 Ao abrir pelo atalho ou pelo Abrir-Repasses.cmd, o programa procura e baixa

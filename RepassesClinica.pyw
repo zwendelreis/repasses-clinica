@@ -1,5 +1,5 @@
 """Aplicativo local para preparar e arquivar repasses de honorários."""
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from calendar import monthrange
 from contextlib import closing
 from datetime import date, datetime
@@ -13,13 +13,15 @@ import sqlite3
 from shutil import copyfileobj
 import sys
 import time
-from threading import Thread
+from threading import Event, Thread
 from typing import NamedTuple
 from queue import Empty, Queue
-from urllib.request import urlopen
+from urllib.parse import urlsplit
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 from zipfile import BadZipFile
 import zlib
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
@@ -1153,6 +1155,350 @@ def selo_rascunho(dados):
     return sha256(dados.encode('utf-8')).hexdigest()
 
 
+def gerar_chave_sincronização():
+    return b64encode(os.urandom(32), altchars=b'-_').decode('ascii').rstrip('=')
+
+
+PORTA_SINCRONIZAÇÃO = 8765
+LIMITE_SINCRONIZAÇÃO = 4 * ((4 * MAX_DOCUMENTO + 2) // 3) + 64 * 1024
+CAMPOS_SINCRONIZADOS = (
+    'id', 'clinica', 'cnpj', 'medico', 'cpf', 'periodo', 'centavos', 'data', 'cidade',
+    'referencia_pix', 'criado', 'enviado', 'forma', 'total_relatorio', 'total_medico_relatorio',
+)
+
+
+def preparar_réplica(db):
+    db.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS sync_configuração (
+            id INTEGER PRIMARY KEY CHECK(id=1), servidor TEXT, cursor INTEGER NOT NULL DEFAULT 0,
+            recebendo INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS sync_pendente (
+            repasse TEXT PRIMARY KEY REFERENCES repasse(id), base INTEGER NOT NULL DEFAULT 0, operação TEXT
+        );
+        CREATE TABLE IF NOT EXISTS sync_conflito (
+            id INTEGER PRIMARY KEY, repasse TEXT NOT NULL, criado TEXT NOT NULL, conteúdo BLOB NOT NULL
+        );
+        INSERT OR IGNORE INTO sync_configuração(id) VALUES (1);
+        CREATE INDEX IF NOT EXISTS sync_pendentes_abertos ON sync_pendente(repasse) WHERE operação IS NOT NULL;
+        CREATE TRIGGER IF NOT EXISTS sync_repasse_novo AFTER INSERT ON repasse
+        WHEN (SELECT recebendo FROM sync_configuração WHERE id=1)=0 BEGIN
+            INSERT INTO sync_pendente(repasse,operação) VALUES (new.id,lower(hex(randomblob(16))))
+            ON CONFLICT(repasse) DO UPDATE SET operação=excluded.operação;
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_repasse_alterado AFTER UPDATE ON repasse
+        WHEN (SELECT recebendo FROM sync_configuração WHERE id=1)=0 BEGIN
+            INSERT INTO sync_pendente(repasse,operação) VALUES (new.id,lower(hex(randomblob(16))))
+            ON CONFLICT(repasse) DO UPDATE SET operação=excluded.operação;
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_documento_novo AFTER INSERT ON documento
+        WHEN (SELECT recebendo FROM sync_configuração WHERE id=1)=0 BEGIN
+            INSERT INTO sync_pendente(repasse,operação) VALUES (new.repasse,lower(hex(randomblob(16))))
+            ON CONFLICT(repasse) DO UPDATE SET operação=excluded.operação;
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_documento_alterado AFTER UPDATE ON documento
+        WHEN (SELECT recebendo FROM sync_configuração WHERE id=1)=0 BEGIN
+            INSERT INTO sync_pendente(repasse,operação) VALUES (new.repasse,lower(hex(randomblob(16))))
+            ON CONFLICT(repasse) DO UPDATE SET operação=excluded.operação;
+        END;
+        INSERT OR IGNORE INTO sync_pendente(repasse,operação) SELECT id,lower(hex(randomblob(16))) FROM repasse;
+        COMMIT;
+    """)
+
+
+def empacotar_repasse(db, código):
+    repasse = db.execute('SELECT * FROM repasse WHERE id=?', (código,)).fetchone()
+    documentos = {
+        tipo: [nome, b64encode(conteúdo).decode('ascii')]
+        for tipo, nome, conteúdo in db.execute(
+            'SELECT tipo, nome, conteudo FROM documento WHERE repasse=?', (código,))
+    }
+    return {'repasse': {campo: repasse[campo] for campo in CAMPOS_SINCRONIZADOS},
+            'documentos': documentos}
+
+
+def json_sincronização(dados):
+    return json.dumps(dados, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+
+def validar_réplica(código, pacote):
+    dados = pacote['repasse']
+    if dados['id'] != código or set(dados) != set(CAMPOS_SINCRONIZADOS):
+        raise ValueError('Cadastro recebido inválido.')
+    if type(dados['centavos']) is not int or not 0 < dados['centavos'] < 10**12:
+        raise ValueError('Valor recebido inválido.')
+    for campo in CAMPOS_SINCRONIZADOS:
+        if campo == 'centavos' or campo == 'enviado' and dados[campo] is None:
+            continue
+        if not isinstance(dados[campo], str) or len(dados[campo]) > 512:
+            raise ValueError('Campo recebido inválido.')
+    if date.fromisoformat(dados['data']).isoformat() != dados['data']:
+        raise ValueError('Data de pagamento recebida inválida.')
+    datetime.fromisoformat(dados['criado'])
+    if dados['enviado']:
+        datetime.fromisoformat(dados['enviado'])
+    arquivos = pacote['documentos']
+    if not {'demonstrativo', 'recibo'}.issubset(arquivos) or set(arquivos) - DOCUMENTOS.keys():
+        raise ValueError('Conjunto de documentos incompleto.')
+    documentos = []
+    for tipo, (nome, conteúdo) in arquivos.items():
+        bytes_arquivo = b64decode(conteúdo, validate=True)
+        if not 0 < len(bytes_arquivo) <= MAX_DOCUMENTO:
+            raise ValueError('Documento fora do limite de tamanho.')
+        extensão = tipo_documento(bytes_arquivo, tipo == 'pix')
+        nome_esperado = DOCUMENTOS[tipo][1] + (extensão if tipo == 'pix' else '')
+        if nome != nome_esperado:
+            raise ValueError('Nome do documento inválido.')
+        documentos.append((código, tipo, nome, bytes_arquivo))
+    return dados, documentos
+
+
+def endereço_sincronização(endereço):
+    partes = urlsplit(endereço.strip().rstrip('/'))
+    local = partes.scheme == 'http' and partes.hostname == '127.0.0.1'
+    if (not local and partes.scheme != 'https' or not partes.hostname or partes.username is not None
+            or partes.path or partes.query or partes.fragment):
+        raise ValueError('Informe o endereço HTTPS privado do servidor, sem caminho ou parâmetros.')
+    if partes.port is not None and not 1 <= partes.port <= 65535:
+        raise ValueError('A porta do servidor é inválida.')
+    return partes.geturl()
+
+
+def protocolo_sincronização(endereço, chave):
+    class SemRedirecionamento(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    inicializador = build_opener(ProxyHandler({}), SemRedirecionamento())
+
+    def requisitar(rota, dados=None):
+        pedido = Request(endereço + rota, data=json_sincronização(dados) if dados is not None else None,
+                         headers={'Authorization': 'Bearer ' + chave, 'Content-Type': 'application/json'})
+        with inicializador.open(pedido, timeout=12) as resposta:
+            resultado = resposta.read(LIMITE_SINCRONIZAÇÃO + 1)
+        if len(resultado) > LIMITE_SINCRONIZAÇÃO:
+            raise ValueError('Resposta acima do limite da sincronização.')
+        return json.loads(resultado)
+
+    return requisitar
+
+
+def iniciar_servidor_sincronização(banco, chave, porta=PORTA_SINCRONIZAÇÃO):
+    from hmac import compare_digest
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    with closing(sqlite3.connect(banco)) as db, db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS sync_central (
+                id INTEGER PRIMARY KEY CHECK(id=1), identidade TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS sync_publicado (
+                repasse TEXT PRIMARY KEY, versão INTEGER NOT NULL UNIQUE, conteúdo BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sync_confirmado (
+                operação TEXT PRIMARY KEY, repasse TEXT NOT NULL, versão INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO sync_central VALUES (1,lower(hex(randomblob(16))),0);
+        """)
+
+    class Servidor(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def get_request(self):
+            conexão, cliente = super().get_request()
+            conexão.settimeout(15)
+            return conexão, cliente
+
+    class Requisição(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def responder(self, status, dados):
+            payload = json_sincronização(dados)
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def autorizado(self):
+            recebido = self.headers.get('Authorization', '').encode('utf-8')
+            if compare_digest(recebido, ('Bearer ' + chave).encode()):
+                return True
+            self.responder(401, {'erro': 'Acesso negado'})
+            return False
+
+        def do_GET(self):
+            if not self.autorizado():
+                return
+            try:
+                with closing(sqlite3.connect(banco)) as db:
+                    if self.path == '/estado':
+                        identidade, cursor = db.execute('SELECT identidade,cursor FROM sync_central WHERE id=1').fetchone()
+                        self.responder(200, {'servidor': identidade, 'cursor': cursor})
+                        return
+                    mudanças = re.fullmatch(r'/alteracoes\?apos=(\d{1,18})', self.path)
+                    if mudanças:
+                        filas = db.execute('SELECT repasse, versão FROM sync_publicado WHERE versão>? '
+                                           'ORDER BY versão LIMIT 12', (int(mudanças[1]),)).fetchall()
+                        self.responder(200, {'alterações': filas})
+                        return
+                    rota = re.fullmatch(r'/repasse/([0-9A-F]{12})', self.path)
+                    if rota:
+                        linha = db.execute('SELECT versão, conteúdo FROM sync_publicado WHERE repasse=?',
+                                           (rota[1],)).fetchone()
+                        if linha:
+                            self.responder(200, {'versão': linha[0], 'pacote': json.loads(zlib.decompress(linha[1]))})
+                            return
+            except (OSError, sqlite3.Error):
+                return
+            self.responder(404, {'erro': 'Registro indisponível'})
+
+        def do_POST(self):
+            if not self.autorizado():
+                return
+            rota = re.fullmatch(r'/repasse/([0-9A-F]{12})', self.path)
+            if not rota:
+                self.responder(404, {'erro': 'Rota inválida'})
+                return
+            try:
+                tamanho = int(self.headers['Content-Length'] or '0')
+                if not 0 < tamanho <= LIMITE_SINCRONIZAÇÃO:
+                    self.responder(413, {'erro': 'Pacote acima do limite'})
+                    return
+                pedido = json.loads(self.rfile.read(tamanho))
+                código, operação, base = rota[1], pedido['operação'], pedido['base']
+                pacote = pedido['pacote']
+                if not re.fullmatch(r'[0-9a-f]{32}', operação) or type(base) is not int or base < 0:
+                    raise ValueError('Operação inválida.')
+                validar_réplica(código, pacote)
+                conteúdo = zlib.compress(json_sincronização(pacote), level=3)
+                with closing(sqlite3.connect(banco)) as db, db:
+                    db.execute('BEGIN IMMEDIATE')
+                    identidade, = db.execute('SELECT identidade FROM sync_central WHERE id=1').fetchone()
+                    if pedido['servidor'] != identidade:
+                        raise ValueError('O servidor mudou.')
+                    anterior = db.execute('SELECT versão FROM sync_confirmado WHERE operação=? AND repasse=?',
+                                          (operação, código)).fetchone()
+                    atual = db.execute('SELECT versão, conteúdo FROM sync_publicado WHERE repasse=?',
+                                       (código,)).fetchone()
+                    if anterior:
+                        resultado = {'versão': anterior[0]}
+                    elif atual and atual[1] == conteúdo:
+                        resultado = {'versão': atual[0]}
+                    elif (atual[0] if atual else 0) != base:
+                        resultado = {'conflito': True}
+                    else:
+                        versão, = db.execute('UPDATE sync_central SET cursor=cursor+1 WHERE id=1 '
+                                             'RETURNING cursor').fetchone()
+                        db.execute('INSERT INTO sync_publicado VALUES (?,?,?) ON CONFLICT(repasse) DO UPDATE '
+                                   'SET versão=excluded.versão, conteúdo=excluded.conteúdo',
+                                   (código, versão, conteúdo))
+                        db.execute("UPDATE estado_backup SET revisão=lower(hex(randomblob(16))) WHERE id=1")
+                        resultado = {'versão': versão}
+                    if 'versão' in resultado and not anterior:
+                        db.execute('INSERT INTO sync_confirmado VALUES (?,?,?)',
+                                   (operação, código, resultado['versão']))
+                self.responder(200, resultado)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                self.responder(400, {'erro': 'Pacote de sincronização inválido'})
+            except sqlite3.Error:
+                self.responder(503, {'erro': 'Servidor ocupado. Tente novamente.'})
+            except OSError:
+                return
+
+    servidor = Servidor(('127.0.0.1', porta), Requisição)
+    Thread(target=servidor.serve_forever, daemon=True).start()
+    return servidor
+
+
+def aplicar_réplica(db, código, remoto, *, conflito=False):
+    revisão, pacote = remoto['versão'], remoto['pacote']
+    atual = db.execute('SELECT base, operação FROM sync_pendente WHERE repasse=?', (código,)).fetchone()
+    if atual and (revisão <= atual[0] or atual[1] and not conflito):
+        return False
+    campos, documentos = validar_réplica(código, pacote)
+    if conflito and atual and atual[1]:
+        anterior = empacotar_repasse(db, código)
+        db.execute('INSERT INTO sync_conflito(repasse, criado, conteúdo) VALUES (?,?,?)',
+                   (código, datetime.now().isoformat(timespec='seconds'),
+                    zlib.compress(json_sincronização(anterior), level=3)))
+    colunas = ', '.join(CAMPOS_SINCRONIZADOS)
+    parâmetros = ', '.join(f':{nome}' for nome in CAMPOS_SINCRONIZADOS)
+    alterações = ', '.join(f'{nome}=excluded.{nome}' for nome in CAMPOS_SINCRONIZADOS if nome != 'id')
+    db.execute('UPDATE sync_configuração SET recebendo=1 WHERE id=1')
+    db.execute(f'INSERT INTO repasse ({colunas}) VALUES ({parâmetros}) ON CONFLICT(id) DO UPDATE SET {alterações}',
+               campos)
+    db.execute('DELETE FROM documento WHERE repasse=?', (código,))
+    db.executemany('INSERT INTO documento VALUES (?,?,?,?)', documentos)
+    db.execute('INSERT INTO sync_pendente VALUES (?,?,NULL) ON CONFLICT(repasse) DO UPDATE '
+               'SET base=excluded.base, operação=NULL', (código, revisão))
+    db.execute('UPDATE sync_configuração SET recebendo=0 WHERE id=1')
+    return True
+
+
+def sincronizar_repasses(banco, requisitar, continuar=lambda: True):
+    alterações = 0
+    mais = False
+    estado = requisitar('/estado')
+    identidade = estado['servidor']
+    if not re.fullmatch(r'[0-9a-f]{32}', identidade):
+        raise ValueError('O endereço informado não corresponde a um servidor Repasses.')
+    with closing(sqlite3.connect(banco)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            atual, cursor = db.execute('SELECT servidor,cursor FROM sync_configuração WHERE id=1').fetchone()
+            if atual not in (None, identidade):
+                raise ValueError('Este computador já está vinculado a outro servidor de repasses.')
+            if cursor > estado['cursor']:
+                raise ValueError('O servidor foi restaurado para uma versão anterior. Revise a base antes de sincronizar.')
+            db.execute('UPDATE sync_configuração SET servidor=? WHERE id=1', (identidade,))
+        envios = db.execute('SELECT repasse FROM sync_pendente WHERE operação IS NOT NULL ORDER BY repasse LIMIT 12').fetchall()
+        for código, in envios:
+            if not continuar():
+                break
+            with db:
+                db.execute('BEGIN')
+                base, operação = db.execute('SELECT base,operação FROM sync_pendente WHERE repasse=?',
+                                            (código,)).fetchone()
+                if operação is None:
+                    continue
+                pacote = empacotar_repasse(db, código)
+            rota = f'/repasse/{código}'
+            resposta = requisitar(rota, {'servidor': identidade, 'base': base, 'operação': operação, 'pacote': pacote})
+            if resposta.get('conflito'):
+                remoto = requisitar(rota)
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    alterações += aplicar_réplica(db, código, remoto, conflito=True)
+            else:
+                with db:
+                    db.execute('UPDATE sync_pendente SET base=MAX(base,?), '
+                               'operação=CASE WHEN operação=? THEN NULL ELSE operação END WHERE repasse=?',
+                               (resposta['versão'], operação, código))
+        if continuar():
+            recebidos = requisitar(f'/alteracoes?apos={cursor}')['alterações']
+            mais = len(recebidos) == 12
+            for código, versão in recebidos:
+                if not continuar():
+                    break
+                local = db.execute('SELECT base,operação FROM sync_pendente WHERE repasse=?', (código,)).fetchone()
+                remoto = None if local and (local[0] >= versão or local[1]) else requisitar(f'/repasse/{código}')
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    if remoto is not None:
+                        alterações += aplicar_réplica(db, código, remoto)
+                    db.execute('UPDATE sync_configuração SET cursor=MAX(cursor,?) WHERE id=1', (versão,))
+                cursor = versão
+        pendências = db.execute('SELECT COUNT(*) FROM sync_pendente WHERE operação IS NOT NULL').fetchone()[0]
+        conflitos = db.execute('SELECT COUNT(*) FROM sync_conflito').fetchone()[0]
+    return alterações, pendências, conflitos, bool(mais or pendências)
+
+
 class Repositorio:
     def __init__(self, caminho):
         caminho.parent.mkdir(parents=True, exist_ok=True)
@@ -1757,6 +2103,27 @@ class Aplicativo:
         self.resumo_backup = tk.StringVar(raiz, value='Backup em preparação')
         self.detalhe_backup = tk.StringVar(raiz)
         self.repo.ao_salvar = self.agendar_backup
+        self.acordar_sync = Event()
+        self.parar_sync = Event()
+        self.fila_sync = Queue()
+        self.status_sync = tk.StringVar(raiz, value='Sincronização desativada.')
+        self.arquivo_sync = repositorio.caminho.with_name('sincronizacao.json')
+        self.configuração_sync = None
+        try:
+            conexão = json.loads(self.arquivo_sync.read_text(encoding='utf-8'))
+            endereço = endereço_sincronização(conexão['endereço'])
+            if conexão['modo'] not in ('servidor', 'cliente') or not re.fullmatch(
+                    r'[A-Za-z0-9_-]{43}', conexão['chave']):
+                raise ValueError('Configuração de sincronização inválida.')
+            if conexão['modo'] == 'cliente' and not endereço.startswith('https://'):
+                raise ValueError('O cliente deve acessar um endereço HTTPS.')
+            if conexão['modo'] == 'servidor' and endereço != f'http://127.0.0.1:{PORTA_SINCRONIZAÇÃO}':
+                raise ValueError('O endereço local do servidor é inválido.')
+            self.configuração_sync = conexão
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError):
+            self.status_sync.set('O arquivo de conexão está indisponível.')
         raiz.protocol('WM_DELETE_WINDOW', self.fechar)
         self.versão = os.environ.get('REPASSES_VERSAO_LOCAL', '')
         self.consultar_versão = verificar_versão
@@ -1793,6 +2160,10 @@ class Aplicativo:
                    command=self.editar_perfil).pack(fill='x', pady=2)
         ttk.Button(barra, text='Dados e backup', style='Central.Nav.TButton',
                    command=self.dados_e_backup).pack(fill='x', pady=2)
+        ttk.Button(barra, text='Sincronização', style='Central.Nav.TButton',
+                   command=self.abrir_sincronização).pack(fill='x', pady=2)
+        ttk.Label(barra, textvariable=self.status_sync, style='Central.NavQuiet.TLabel',
+                  wraplength=167, justify='left').pack(anchor='w', pady=(4, 0))
         atualização = ttk.Frame(barra, style='Central.Nav.TFrame')
         atualização.pack(side='bottom', fill='x')
         tk.Frame(atualização, background=CENTRAL['borda'], height=1).pack(fill='x', pady=(0, 10))
@@ -2011,6 +2382,9 @@ class Aplicativo:
         self.recarregar()
         self.aplicar_perfil()
         self.raiz.after(100, self.acompanhar_backup)
+        if self.configuração_sync:
+            self.status_sync.set('Conectando ao servidor…')
+            self.raiz.after_idle(lambda: self.iniciar_sincronização(self.configuração_sync))
 
     def abrir_resumo_mensal(self):
         mês = date.today() if self.histórico_completo else self.período_ativo()[0]
@@ -2432,6 +2806,7 @@ class Aplicativo:
             messagebox.showerror('Falha ao anexar o documento', str(erro), parent=self.raiz)
 
     def agendar_backup(self, forçar=False):
+        self.acordar_sync.set()
         self.copia_pendente = True
         self.copia_forçada = self.copia_forçada or forçar
         self.próxima_cópia = time.monotonic() + (0 if forçar or self.fechando else 1.5)
@@ -2478,6 +2853,8 @@ class Aplicativo:
             if self.fechando:
                 if self.reinício_pendente:
                     self.reiniciar()
+                self.parar_sync.set()
+                self.acordar_sync.set()
                 self.raiz.destroy()
                 return
 
@@ -2547,6 +2924,216 @@ class Aplicativo:
         self.fechando = True
         self.aviso.configure(text='Fechando o aplicativo após conferir o backup local…')
         self.agendar_backup()
+
+    def iniciar_sincronização(self, configuração):
+        try:
+            with self.repo.db:
+                preparar_réplica(self.repo.db)
+        except sqlite3.Error:
+            self.status_sync.set('Não foi possível preparar o banco local para sincronizar.')
+            return
+        caminho = self.repo.caminho
+        def executar():
+            servidor = None
+            try:
+                if configuração['modo'] == 'servidor':
+                    servidor = iniciar_servidor_sincronização(caminho, configuração['chave'])
+                requisitar = protocolo_sincronização(configuração['endereço'], configuração['chave'])
+                while not self.parar_sync.is_set():
+                    espera = 15
+                    try:
+                        alterações, pendentes, conflitos, mais = sincronizar_repasses(
+                            caminho, requisitar, lambda: not self.parar_sync.is_set())
+                        estado = ('Em sincronização' if mais else 'Dados sincronizados')
+                        if pendentes:
+                            estado += f' · {pendentes} na fila'
+                        if conflitos:
+                            estado += f' · {conflitos} versão(ões) para revisar'
+                        self.fila_sync.put((estado, alterações))
+                        espera = 0.25 if mais else 15
+                    except HTTPError as erro:
+                        texto = 'Chave recusada pelo servidor.' if erro.code == 401 else (
+                            'Sincronização interrompida. Os registros continuam salvos neste computador.')
+                        self.fila_sync.put((texto, 0))
+                    except ValueError as erro:
+                        self.fila_sync.put((str(erro), 0))
+                    except (OSError, sqlite3.Error, TypeError, KeyError):
+                        self.fila_sync.put(('Sem conexão com o servidor. Alterações salvas neste computador.', 0))
+                    self.acordar_sync.wait(espera)
+                    self.acordar_sync.clear()
+            except ImportError:
+                self.fila_sync.put(('Use o instalador atualizado para ativar este computador como servidor.', 0))
+            except (OSError, sqlite3.Error, ValueError, KeyError):
+                self.fila_sync.put(('Falha ao iniciar a sincronização. Confira o endereço e a porta.', 0))
+            finally:
+                if servidor is not None:
+                    servidor.shutdown()
+                    servidor.server_close()
+
+        Thread(target=executar, daemon=True).start()
+        self.raiz.after(250, self.acompanhar_sincronização)
+
+    def acompanhar_sincronização(self):
+        alterações = 0
+        try:
+            while True:
+                estado, total = self.fila_sync.get_nowait()
+                self.status_sync.set(estado)
+                alterações += total
+        except Empty:
+            pass
+        if alterações:
+            self.recarregar(self.selecionado())
+        if not self.parar_sync.is_set():
+            self.raiz.after(500, self.acompanhar_sincronização)
+
+    def abrir_sincronização(self, editar=False):
+        janela = self.janela('Sincronização')
+        self.cabeçalho_formulário(janela, 'Sincronização', 'Repasses e PDFs nos dois computadores')
+        área = ttk.Frame(janela, padding=18)
+        área.pack(fill='both', expand=True)
+        ttk.Label(área, textvariable=self.status_sync, wraplength=490).pack(anchor='w', pady=(0, 10))
+        configuração = self.configuração_sync
+        if configuração and not editar:
+            if configuração['modo'] == 'servidor':
+                ttk.Label(área, text=f'Servidor deste computador · porta {PORTA_SINCRONIZAÇÃO}',
+                          wraplength=470).pack(anchor='w')
+                ttk.Label(área, text='Mantenha o aplicativo aberto neste computador. Na clínica, use o endereço '
+                                      'HTTPS da rede privada e a chave abaixo.', wraplength=460).pack(anchor='w', pady=6)
+                chave = ttk.Entry(área, show='•', width=47)
+                chave.insert(0, configuração['chave'])
+                chave.state(['readonly'])
+                chave.pack(fill='x', pady=4)
+                def copiar_chave():
+                    janela.clipboard_clear()
+                    janela.clipboard_append(configuração['chave'])
+                ttk.Button(área, text='Copiar chave', command=copiar_chave).pack(anchor='w', pady=4)
+            else:
+                ttk.Label(área, text=configuração['endereço'], wraplength=480).pack(anchor='w')
+
+                def abrir_edição():
+                    janela.destroy()
+                    self.abrir_sincronização(editar=True)
+
+                ttk.Button(área, text='Editar conexão', command=abrir_edição).pack(anchor='w', pady=4)
+            ttk.Button(área, text='Sincronizar agora', style='Primary.TButton',
+                       command=self.acordar_sync.set).pack(anchor='w', pady=(12, 4))
+            ttk.Button(área, text='Revisar versões em conflito…',
+                       command=lambda: self.revisar_conflitos(janela)).pack(anchor='w', pady=4)
+            return
+
+        ttk.Label(área, text='O histórico e os PDFs ficam neste computador. As mudanças são enviadas '
+                              'automaticamente quando o servidor estiver disponível.', wraplength=474).pack(anchor='w')
+
+        def salvar(dados):
+            try:
+                with self.repo.db:
+                    preparar_réplica(self.repo.db)
+                with TemporaryDirectory(dir=self.repo.caminho.parent) as temp:
+                    arquivo = Path(temp) / 'conexão.json'
+                    arquivo.write_text(json.dumps(dados), encoding='utf-8')
+                    if os.name != 'nt':
+                        arquivo.chmod(0o600)
+                    arquivo.replace(self.arquivo_sync)
+            except (OSError, sqlite3.Error) as erro:
+                messagebox.showerror('Sincronização indisponível', str(erro), parent=janela)
+                return
+            if editar:
+                messagebox.showinfo('Conexão salva', 'Feche e reabra o aplicativo para usar a conexão atualizada.',
+                                    parent=janela)
+                janela.destroy()
+                return
+            self.configuração_sync = dados
+            self.status_sync.set('Conectando ao servidor…')
+            self.iniciar_sincronização(dados)
+            janela.destroy()
+            self.abrir_sincronização()
+
+        def hospedar():
+            try:
+                import http.server
+            except ImportError:
+                messagebox.showinfo('Instalador atualizado',
+                                    'Instale esta versão pelo novo instalador para ativar o servidor.',
+                                    parent=janela)
+                return
+            if messagebox.askyesno('Ativar servidor', 'Este é o computador de casa que vai hospedar a base compartilhada?',
+                                   parent=janela):
+                salvar({'modo': 'servidor', 'endereço': f'http://127.0.0.1:{PORTA_SINCRONIZAÇÃO}',
+                        'chave': gerar_chave_sincronização()})
+
+        if not editar:
+            ttk.Button(área, text='Ativar servidor neste computador', command=hospedar).pack(anchor='w', pady=(11, 6))
+        ttk.Separator(área).pack(fill='x', pady=8)
+        ttk.Label(área, text='Endereço HTTPS privado do servidor').pack(anchor='w')
+        endereço = ttk.Entry(área, width=47)
+        if editar:
+            endereço.insert(0, configuração['endereço'])
+        endereço.pack(fill='x', pady=(3, 8))
+        ttk.Label(área, text='Chave de conexão').pack(anchor='w')
+        chave = ttk.Entry(área, show='•', width=47)
+        if editar:
+            chave.insert(0, configuração['chave'])
+        chave.pack(fill='x', pady=(3, 8))
+
+        def conectar():
+            try:
+                url, segredo = endereço_sincronização(endereço.get()), chave.get().strip()
+                if not re.fullmatch(r'[A-Za-z0-9_-]{43}', segredo):
+                    raise ValueError('Cole a chave de conexão gerada no computador servidor.')
+                if not url.startswith('https://'):
+                    raise ValueError('Para conectar outro computador, use o endereço HTTPS privado.')
+            except ValueError as erro:
+                messagebox.showerror('Confira a conexão', str(erro), parent=janela)
+                return
+            salvar({'modo': 'cliente', 'endereço': url, 'chave': segredo})
+
+        ttk.Button(área, text='Salvar conexão' if editar else 'Conectar a um servidor', style='Primary.TButton',
+                   command=conectar).pack(anchor='w', pady=(4, 0))
+
+    def revisar_conflitos(self, anterior):
+        linhas = self.repo.db.execute(
+            'SELECT id, repasse, criado FROM sync_conflito ORDER BY id DESC').fetchall()
+        if not linhas:
+            messagebox.showinfo('Versões em conflito', 'Nenhuma versão local para revisar.', parent=anterior)
+            return
+        janela = self.janela('Versões em conflito')
+        self.cabeçalho_formulário(janela, 'Versões em conflito')
+        área = ttk.Frame(janela, padding=16)
+        área.pack(fill='both', expand=True)
+        ttk.Label(área, text='A versão compartilhada está no histórico. Aqui você pode salvar '
+                              'os documentos e os dados da outra versão para conferir ou anexar novamente.',
+                  wraplength=460).pack(anchor='w', pady=(0, 8))
+        lista = ttk.Treeview(área, columns=('recibo', 'criado'), show='headings', height=7,
+                             selectmode='browse', style='Central.Treeview')
+        for campo, título in (('recibo', 'Recibo'), ('criado', 'Versão preservada em')):
+            lista.heading(campo, text=título)
+        for linha in linhas:
+            lista.insert('', 'end', iid=str(linha['id']), values=(linha['repasse'], linha['criado']))
+        lista.pack(fill='both', expand=True)
+        lista.selection_set(str(linhas[0]['id']))
+
+        def exportar():
+            selecionados = lista.selection()
+            if not selecionados:
+                return
+            destino = filedialog.askdirectory(parent=janela, title='Escolha a pasta para a versão preservada')
+            if not destino:
+                return
+            try:
+                código, conteúdo = self.repo.db.execute(
+                    'SELECT repasse, conteúdo FROM sync_conflito WHERE id=?', (selecionados[0],)).fetchone()
+                dados, documentos = validar_réplica(código, json.loads(zlib.decompress(conteúdo)))
+                pasta = Path(mkdtemp(prefix=f'Recibo-{código}-', dir=destino))
+                (pasta / 'dados-do-recibo.json').write_bytes(json_sincronização(dados))
+                for _, _, nome, bytes_arquivo in documentos:
+                    (pasta / nome).write_bytes(bytes_arquivo)
+                messagebox.showinfo('Versão salva', f'Arquivos em {pasta}', parent=janela)
+            except (OSError, ValueError, sqlite3.Error) as erro:
+                messagebox.showerror('Falha ao salvar', str(erro), parent=janela)
+
+        ttk.Button(área, text='Salvar versão selecionada…', style='Primary.TButton',
+                   command=exportar).pack(anchor='e', pady=(8, 0))
 
     def dados_e_backup(self):
         janela = self.janela('Dados e backup')
@@ -3389,9 +3976,13 @@ def main():
         raiz.destroy()
         return
     try:
-        Aplicativo(raiz, repo, verificar_versão=globals().get('consultar_atualização'),
-                   reiniciar=globals().get('agendar_reinício'))
-        raiz.mainloop()
+        app = Aplicativo(raiz, repo, verificar_versão=globals().get('consultar_atualização'),
+                         reiniciar=globals().get('agendar_reinício'))
+        try:
+            raiz.mainloop()
+        finally:
+            app.parar_sync.set()
+            app.acordar_sync.set()
     finally:
         repo.db.close()
 

@@ -209,6 +209,26 @@ def testar_instalação():
 
                 raiz.deiconify()
                 esperar_status('Não foi possível')
+                app.abrir_sincronização()
+                raiz.update()
+                sincronização = next(janela for janela in raiz.winfo_children() if isinstance(janela, tk.Toplevel))
+                if sincronização.title() != 'Sincronização':
+                    raise RuntimeError('A tela de sincronização não abriu.')
+                sincronização.destroy()
+                módulo['preparar_réplica'](repo.db)
+                chave = módulo['gerar_chave_sincronização']()
+                servidor = módulo['iniciar_servidor_sincronização'](repo.caminho, chave, porta=0)
+                try:
+                    pedir = módulo['protocolo_sincronização'](f'http://127.0.0.1:{servidor.server_port}', chave)
+                    _, pendentes, _, _ = módulo['sincronizar_repasses'](repo.caminho, pedir)
+                    if pendentes != 4:
+                        raise RuntimeError('A fila inicial de sincronização não foi processada.')
+                    _, pendentes, _, _ = módulo['sincronizar_repasses'](repo.caminho, pedir)
+                    if pendentes:
+                        raise RuntimeError('A sincronização deixou registros na fila.')
+                finally:
+                    servidor.shutdown()
+                    servidor.server_close()
                 if len(app.lista.get_children()) != 15:
                     raise RuntimeError('O histórico mensal não foi carregado.')
                 for tamanho in ('1010x650', '1320x790', '1080x680'):
