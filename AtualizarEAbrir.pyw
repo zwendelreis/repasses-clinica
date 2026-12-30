@@ -112,24 +112,31 @@ def checar():
         return
 
 
+def consultar_atualização(tag_aberta):
+    instalada, tag, _ = versoes_locais()[0]
+    if instalada <= versão(tag_aberta):
+        instalar_versão()
+        instalada, tag, _ = versoes_locais()[0]
+    return tag if instalada > versão(tag_aberta) else None
+
+
 def abrir():
-    try:
-        comando = [sys.executable]
-        if not getattr(sys, 'frozen', False):
-            comando.append(__file__)
-        verificação = subprocess.Popen(
-            [*comando, '--verificar'],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        # Em uma conexão lenta, deixe a verificação terminar em segundo plano.
-        verificação.wait(timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    comando = [sys.executable]
+    if not getattr(sys, 'frozen', False):
+        comando.append(__file__)
     for _, tag, arquivo in versoes_locais():
         os.environ['REPASSES_VERSAO_LOCAL'] = tag
+        reiniciar = False
+
+        def agendar_reinício():
+            nonlocal reiniciar
+            reiniciar = True
+
         try:
-            runpy.run_path(str(arquivo), run_name='__main__')
-            return
+            runpy.run_path(str(arquivo), run_name='__main__', init_globals={
+                'consultar_atualização': consultar_atualização,
+                'agendar_reinício': agendar_reinício,
+            })
         except Exception:
             if arquivo == PASTA / APP:
                 raise
@@ -137,9 +144,18 @@ def abrir():
                 arquivo.rename(arquivo.with_suffix(f'.{os.getpid()}.falha'))
             except OSError:
                 pass
+            continue
+        if reiniciar:
+            try:
+                subprocess.Popen(comando)
+            except OSError:
+                from tkinter import messagebox
+                messagebox.showerror('Atualização pronta', 'Abra novamente pelo atalho para aplicar a atualização.')
+        return
 
 
 def testar_instalação():
+    from time import monotonic, sleep
     import tkinter as tk
     from pypdf import PdfReader, PdfWriter
 
@@ -158,8 +174,33 @@ def testar_instalação():
         with TemporaryDirectory() as pasta:
             repo = módulo['Repositorio'](Path(pasta) / 'repasses.sqlite3')
             try:
-                módulo['Aplicativo'](raiz, repo)
-                raiz.update_idletasks()
+                consultas = iter((OSError('Conexão indisponível no teste'), 'v99.0.0'))
+                reinícios = []
+
+                def consultar(_tag):
+                    resultado = next(consultas)
+                    if isinstance(resultado, OSError):
+                        raise resultado
+                    return resultado
+
+                app = módulo['Aplicativo'](raiz, repo, verificar_versão=consultar,
+                                           reiniciar=lambda: reinícios.append(True))
+
+                def esperar_status(texto):
+                    limite = monotonic() + 4
+                    while monotonic() < limite:
+                        raiz.update()
+                        if texto in app.status_atualização.cget('text'):
+                            return
+                        sleep(0.03)
+                    raise RuntimeError(f'O status da atualização não mostrou {texto!r}.')
+
+                esperar_status('Não foi possível')
+                app.botão_atualização.invoke()
+                esperar_status('v99.0.0 baixada')
+                app.botão_atualização.invoke()
+                if not app.fechando or not reinícios:
+                    raise RuntimeError('O botão não solicitou a reinicialização para atualizar.')
             finally:
                 repo.db.close()
     finally:

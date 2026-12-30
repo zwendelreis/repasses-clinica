@@ -95,14 +95,17 @@ o aplicativo novamente.
 
 Atualizações
 
-Na abertura pelo atalho, ou pelo Abrir-Repasses.cmd na edição portátil, o
-programa consulta as versões estáveis de zwendelreis/repasses-clinica no GitHub. Se houver uma
-versão mais nova, ele confere o SHA-256 informado pelo GitHub e instala
-somente o arquivo do aplicativo em %LOCALAPPDATA%\RepassesClinica\versoes.
-O banco e os PDFs ficam no mesmo lugar. Quando a consulta falha, a versão
-já disponível abre normalmente. A consulta pode acrescentar até 5 segundos
-à abertura. Se levar mais tempo, ela continua em segundo plano e a versão
-baixada entra na próxima abertura.
+Ao abrir pelo atalho ou pelo Abrir-Repasses.cmd, o programa procura e baixa
+atualizações em segundo plano. A barra lateral mostra a versão e
+o resultado da consulta. Também é possível clicar em Verificar atualização.
+Quando aparecer Reiniciar e atualizar, clique para aplicar a versão baixada.
+Se você fechar o programa normalmente, a versão entra na próxima abertura.
+
+O inicializador verifica o SHA-256 do pacote e guarda a atualização em
+%LOCALAPPDATA%\RepassesClinica\versoes. Se o GitHub estiver indisponível,
+a versão local continua funcionando. O banco e os PDFs ficam na pasta de dados.
+Quem tem o inicializador anterior à 1.4.3 precisa usar o novo instalador uma
+vez para ativar o aviso e a verificação pela tela.
 
 A atualização depende de uma Release publicada com repasses-atualizacao.zip.
 Para um repositório privado, configure uma credencial do GitHub com leitura

@@ -1550,7 +1550,7 @@ def tema(raiz):
 
 
 class Aplicativo:
-    def __init__(self, raiz, repositorio):
+    def __init__(self, raiz, repositorio, verificar_versão=None, reiniciar=None):
         self.raiz = raiz
         self.repo = repositorio
         self.copias = CopiasAutomaticas(repositorio.caminho)
@@ -1564,8 +1564,11 @@ class Aplicativo:
         self.detalhe_backup = tk.StringVar(raiz)
         self.repo.ao_salvar = self.agendar_backup
         raiz.protocol('WM_DELETE_WINDOW', self.fechar)
-        versão = os.environ.get('REPASSES_VERSAO_LOCAL', '')
-        raiz.title(' '.join(filter(None, ('Repasses da clínica', versão))))
+        self.versão = os.environ.get('REPASSES_VERSAO_LOCAL', '')
+        self.consultar_versão = verificar_versão
+        self.reiniciar = reiniciar
+        self.fila_atualização = Queue()
+        raiz.title(' '.join(filter(None, ('Repasses da clínica', self.versão))))
         raiz.geometry('1280x800')
         raiz.minsize(980, 710)
         tema(raiz)
@@ -1588,7 +1591,21 @@ class Aplicativo:
                    command=self.editar_perfil).pack(fill='x', pady=2)
         ttk.Button(barra, text='Dados e backup', style='Central.Nav.TButton',
                    command=self.dados_e_backup).pack(fill='x', pady=2)
-        ttk.Label(barra, text=versão, style='Central.NavQuiet.TLabel').pack(side='bottom', anchor='w')
+        atualização = ttk.Frame(barra, style='Central.Nav.TFrame')
+        atualização.pack(fill='x', pady=(22, 0))
+        if self.versão:
+            ttk.Label(atualização, text=f'Versão {self.versão}', style='Central.NavQuiet.TLabel').pack(anchor='w')
+        if self.consultar_versão:
+            self.status_atualização = ttk.Label(atualização, style='Central.NavQuiet.TLabel',
+                                                 wraplength=148, justify='left')
+            self.status_atualização.pack(anchor='w', pady=(4, 4))
+            self.botão_atualização = ttk.Button(atualização, text='Verificar atualização',
+                                                 style='Central.Nav.TButton', command=self.verificar_atualização)
+            self.botão_atualização.pack(fill='x')
+            raiz.after_idle(self.verificar_atualização)
+        elif self.versão:
+            ttk.Label(atualização, text='Instale o novo inicializador para acompanhar as atualizações aqui.',
+                      style='Central.NavQuiet.TLabel', wraplength=148, justify='left').pack(anchor='w', pady=(4, 0))
 
         base = ttk.Frame(raiz, padding=(19, 15), style='Central.TFrame')
         base.pack(fill='both', expand=True)
@@ -2139,6 +2156,42 @@ class Aplicativo:
             Thread(target=copiar, daemon=True).start()
 
         self.raiz.after(250, self.acompanhar_backup)
+
+    def verificar_atualização(self):
+        self.botão_atualização.state(['disabled'])
+        self.status_atualização.configure(text='Consultando o GitHub…')
+
+        def consultar():
+            try:
+                tag = self.consultar_versão(self.versão)
+            except (BadZipFile, OSError, KeyError, RuntimeError, SyntaxError, TypeError, ValueError) as erro:
+                self.fila_atualização.put((None, erro))
+            else:
+                self.fila_atualização.put((tag, None))
+
+        Thread(target=consultar, daemon=True).start()
+        self.raiz.after(120, self.acompanhar_atualização)
+
+    def acompanhar_atualização(self):
+        try:
+            tag, erro = self.fila_atualização.get_nowait()
+        except Empty:
+            self.raiz.after(120, self.acompanhar_atualização)
+            return
+        if tag:
+            self.status_atualização.configure(text=f'Versão {tag} baixada e pronta.')
+            self.botão_atualização.configure(text='Reiniciar e atualizar', style='Central.Primary.TButton',
+                                             command=self.aplicar_atualização)
+        elif erro:
+            self.status_atualização.configure(text='Não foi possível baixar ou verificar a atualização.')
+        else:
+            self.status_atualização.configure(text='Aplicativo atualizado.')
+        self.botão_atualização.state(['!disabled'])
+
+    def aplicar_atualização(self):
+        self.fechar()
+        if self.fechando:
+            self.reiniciar()
 
     def fechar(self):
         if self.fechando:
@@ -2785,7 +2838,8 @@ def main():
         raiz.destroy()
         return
     try:
-        Aplicativo(raiz, repo)
+        Aplicativo(raiz, repo, verificar_versão=globals().get('consultar_atualização'),
+                   reiniciar=globals().get('agendar_reinício'))
         raiz.mainloop()
     finally:
         repo.db.close()
