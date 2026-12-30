@@ -2,7 +2,7 @@
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -114,8 +114,11 @@ def checar():
 
 def abrir():
     try:
+        comando = [sys.executable]
+        if not getattr(sys, 'frozen', False):
+            comando.append(__file__)
         verificação = subprocess.Popen(
-            [sys.executable, __file__, '--verificar'],
+            [*comando, '--verificar'],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         # Em uma conexão lenta, deixe a verificação terminar em segundo plano.
@@ -136,5 +139,38 @@ def abrir():
                 pass
 
 
+def testar_instalação():
+    import tkinter as tk
+    from pypdf import PdfReader, PdfWriter
+
+    pdf = BytesIO()
+    escritor = PdfWriter()
+    escritor.add_blank_page(100, 100)
+    escritor.write(pdf)
+    pdf.seek(0)
+    if len(PdfReader(pdf).pages) != 1:
+        raise RuntimeError('Falha ao ler o PDF de teste.')
+
+    módulo = runpy.run_path(str(PASTA / APP))
+    raiz = tk.Tk()
+    raiz.withdraw()
+    try:
+        with TemporaryDirectory() as pasta:
+            repo = módulo['Repositorio'](Path(pasta) / 'repasses.sqlite3')
+            try:
+                módulo['Aplicativo'](raiz, repo)
+                raiz.update_idletasks()
+            finally:
+                repo.db.close()
+    finally:
+        raiz.destroy()
+
+
 if __name__ == '__main__':
-    checar() if sys.argv[1:] == ['--verificar'] else abrir()
+    argumentos = sys.argv[1:]
+    if argumentos == ['--verificar']:
+        checar()
+    elif argumentos == ['--testar-instalacao']:
+        testar_instalação()
+    else:
+        abrir()

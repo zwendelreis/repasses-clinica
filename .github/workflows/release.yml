@@ -14,11 +14,85 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  instalador:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+      - name: Empacotar aplicativo e instalador
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Versão inválida: $version" }
+
+          python -m pip install "pyinstaller==6.16.0" "pypdf==6.21.4"
+
+          # O arquivo .py permite analisar os imports da interface. O inicializador
+          # carrega o .pyw distribuído ou a cópia mais recente baixada do GitHub.
+          New-Item -ItemType Directory -Path build\analise -Force | Out-Null
+          Copy-Item RepassesClinica.pyw build\analise\RepassesClinica.py
+          python -m PyInstaller --noconfirm --windowed --onedir --name RepassesClinica `
+            --paths build\analise --hidden-import RepassesClinica --copy-metadata pypdf `
+            --add-data 'RepassesClinica.pyw:.' --add-data 'VERSION:.' `
+            --add-data "$env:pythonLocation\LICENSE.txt:licencas\Python" AtualizarEAbrir.pyw
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup --version=6.4.3 --yes --no-progress }
+          & $iscc "/DVersao=$($version.Substring(1))" "/DRaiz=$PWD" instalador\Windows.iss
+      - name: Testar instalação, abertura e desinstalação
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-VerifiedProcess {
+            param([string]$Path, [string[]]$Arguments)
+            $process = Start-Process -FilePath $Path -ArgumentList $Arguments -PassThru
+            if (!$process.WaitForExit(60000)) {
+              Stop-Process -Id $process.Id -Force
+              throw "Tempo esgotado ao executar $Path"
+            }
+            if ($process.ExitCode -ne 0) { throw "$Path terminou com código $($process.ExitCode)" }
+          }
+
+          $folder = Join-Path $env:RUNNER_TEMP 'Repasses instalado'
+          $data = Join-Path $env:LOCALAPPDATA 'RepassesClinica'
+          New-Item -ItemType Directory -Path "$data\backups" -Force | Out-Null
+          Set-Content "$data\repasses.sqlite3" 'dados existentes'
+          Set-Content "$data\backups\copia.sqlite3" 'backup existente'
+          Invoke-VerifiedProcess "$PWD\Repasses-da-Clinica-Instalador.exe" @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOTASKS', "/DIR=`"$folder`""
+          )
+          if (!(Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Repasses da Clínica.lnk")) {
+            throw 'Atalho do menu Iniciar ausente'
+          }
+          Invoke-VerifiedProcess "$folder\RepassesClinica.exe" @('--testar-instalacao')
+          Invoke-VerifiedProcess "$folder\RepassesClinica.exe" @('--verificar')
+          Invoke-VerifiedProcess "$folder\unins000.exe" @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+          if ((Get-Content "$data\repasses.sqlite3") -ne 'dados existentes' -or
+              (Get-Content "$data\backups\copia.sqlite3") -ne 'backup existente') {
+            throw 'Os dados existentes ou o backup foram alterados'
+          }
+          if (Test-Path "$folder\RepassesClinica.exe") { throw 'A desinstalação deixou o executável' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instalador-windows
+          path: Repasses-da-Clinica-Instalador.exe
+          if-no-files-found: error
+
   publicar:
+    needs: instalador
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: instalador-windows
       - name: Conferir versão e empacotar
         shell: bash
         run: |
@@ -41,4 +115,4 @@ jobs:
             exit 0
           fi
           gh release create "$VERSAO" --target "$GITHUB_SHA" --latest --generate-notes \
-            repasses-atualizacao.zip Repasses-da-Clinica-Windows.zip
+            repasses-atualizacao.zip Repasses-da-Clinica-Windows.zip Repasses-da-Clinica-Instalador.exe

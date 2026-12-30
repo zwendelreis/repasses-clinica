@@ -1,19 +1,20 @@
 Repasses da clínica
 Aplicativo local para Windows
 
-Primeira abertura
+Instalação no Windows
 
-1. Extraia o ZIP para uma pasta.
-2. Se o computador ainda não tem Python 3.10 ou superior, instale uma versão
-   atual pelo site oficial https://www.python.org/downloads/windows/. No
-   instalador, mantenha o suporte a Tcl/Tk e habilite o acesso ao Python pelo PATH
-   se a opção for apresentada.
-3. Abra Abrir-Repasses.cmd. Os dois arquivos do aplicativo devem ficar na
-   mesma pasta.
+1. Baixe Repasses-da-Clinica-Instalador.exe na versão mais recente do GitHub.
+2. Abra o instalador e siga as etapas. Ele inclui o Python e o leitor de PDF,
+   instala para o usuário atual e cria um atalho no menu Iniciar. O atalho na
+   área de trabalho pode ser desmarcado.
+3. Abra Repasses da Clínica pelo atalho. O aplicativo verifica atualizações
+   ao iniciar. É possível abrir e importar PDFs mesmo sem internet.
 
-O aplicativo abre em uma janela própria e usa um banco de dados local.
-Não exige servidor ou conta no aplicativo. Na primeira importação, o
-leitor de PDF gratuito pode precisar ser baixado uma única vez.
+O instalador atende Windows 10 ou 11 de 64 bits compatível com aplicativos x64.
+A instalação usa a mesma pasta de dados das edições anteriores no mesmo
+usuário do Windows. O banco, documentos e backups ficam fora da instalação e
+são preservados ao desinstalar. O ZIP continua disponível para uso portátil
+com Python 3.10 ou superior e suporte a Tcl/Tk instalados.
 
 Identidade da clínica
 
@@ -93,8 +94,8 @@ o aplicativo novamente.
 
 Atualizações
 
-Abra sempre pelo Abrir-Repasses.cmd. Na abertura, o programa consulta as
-versões estáveis de zwendelreis/repasses-clinica no GitHub. Se houver uma
+Na abertura pelo atalho, ou pelo Abrir-Repasses.cmd na edição portátil, o
+programa consulta as versões estáveis de zwendelreis/repasses-clinica no GitHub. Se houver uma
 versão mais nova, ele confere o SHA-256 informado pelo GitHub e instala
 somente o arquivo do aplicativo em %LOCALAPPDATA%\RepassesClinica\versoes.
 O banco e os PDFs ficam no mesmo lugar. Quando a consulta falha, a versão
@@ -109,5 +110,5 @@ do usuário do Windows. Nunca inclua a credencial nos arquivos do projeto.
 
 Para publicar uma versão, atualize VERSION no formato v1.2.3 e envie
 a alteração à branch main. O workflow de Release cria a tag e publica o
-ZIP de instalação e o pacote de atualização. Atualizações do inicializador
-exigem substituir o pacote de instalação.
+instalador EXE, o ZIP portátil e o pacote de atualização. Atualizações do
+inicializador são distribuídas pelo instalador EXE e pelo ZIP portátil.
