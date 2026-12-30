@@ -155,6 +155,7 @@ def abrir():
 
 
 def testar_instalação():
+    from datetime import date, timedelta
     from time import monotonic, sleep
     import tkinter as tk
     from pypdf import PdfReader, PdfWriter
@@ -175,6 +176,17 @@ def testar_instalação():
         with TemporaryDirectory() as pasta:
             repo = módulo['Repositorio'](Path(pasta) / 'repasses.sqlite3')
             try:
+                agora = date.today()
+                anterior = agora.replace(day=1) - timedelta(days=1)
+                demonstrativo = pdf.getvalue()
+                for índice, pagamento in enumerate([agora] * 15 + [anterior]):
+                    repo.cadastrar({
+                        'clinica': 'Promed Especialidades Médicas', 'cnpj': '04.790.927/0001-23',
+                        'medico': f'Médico de teste {índice:02d}', 'cpf': '123.456.789-09',
+                        'periodo': 'Demonstrativo de teste', 'cidade': 'Guanambi - BA',
+                        'valor': '123,45', 'data': pagamento.strftime('%d/%m/%Y'),
+                        'forma': 'Pix', 'referencia_pix': '',
+                    }, demonstrativo, None)
                 consultas = iter((OSError('Conexão indisponível no teste'), 'v99.0.0'))
 
                 def consultar(_tag):
@@ -195,7 +207,22 @@ def testar_instalação():
                         sleep(0.03)
                     raise RuntimeError(f'O status da atualização não mostrou {texto!r}.')
 
+                raiz.deiconify()
                 esperar_status('Não foi possível')
+                if len(app.lista.get_children()) != 15:
+                    raise RuntimeError('O histórico mensal não foi carregado.')
+                for tamanho in ('1010x650', '1320x790', '1080x680'):
+                    raiz.geometry(tamanho)
+                    raiz.update()
+                app.mostrar_histórico()
+                app.busca.set('Médico de teste 15')
+                raiz.update()
+                if len(app.lista.get_children()) != 1:
+                    raise RuntimeError('A busca no histórico completo não encontrou o recibo.')
+                app.novo()
+                raiz.update()
+                if not app.assistente.guardar_e_fechar():
+                    raise RuntimeError('Falha ao fechar a janela do recibo.')
                 app.botão_atualização.invoke()
                 esperar_status('v99.0.0 baixada')
                 app.botão_atualização.invoke()

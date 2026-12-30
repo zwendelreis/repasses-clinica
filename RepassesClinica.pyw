@@ -1527,23 +1527,6 @@ def marca_clara(raiz, original, região, passo):
     return tk.PhotoImage(master=raiz, data=f'P6\n{largura} {altura}\n255\n'.encode() + pixels, format='ppm')
 
 
-def superfície(raiz, cor, contorno, raio):
-    tamanho = 2 * raio + 3
-    desenho = tk.PhotoImage(master=raiz, width=tamanho, height=tamanho)
-
-    def camada(tom, margem):
-        limite = tamanho - margem
-        curva = raio - margem
-        for y in range(margem, limite):
-            distância = max(margem + curva - y - 0.5, y - (limite - curva) + 0.5, 0)
-            canto = margem + max(0, round(curva - max(0, curva**2 - distância**2)**0.5))
-            desenho.put(tom, to=(canto, y, tamanho - canto, y + 1))
-
-    camada(contorno, 0)
-    camada(cor, 1)
-    return desenho
-
-
 def tema(raiz):
     raiz.configure(background=CENTRAL['fundo'])
     família = 'Segoe UI' if os.name == 'nt' else 'TkDefaultFont'
@@ -1557,22 +1540,8 @@ def tema(raiz):
     estilo.configure('TFrame', background=CENTRAL['fundo'])
     estilo.configure('Card.TFrame', background=CENTRAL['painel'])
     estilo.configure('Logo.TLabel', background=CENTRAL['branco'])
-    # A imagem de borda se estica com o layout, sem redimensionar os cantos.
-    painel = superfície(raiz, CENTRAL['painel'], CENTRAL['borda'], 12)
-    estilo.element_create('Promed.panel', 'image', painel, border=13, sticky='nsew')
-    estilo.layout('Surface.TFrame', [('Promed.panel', {'sticky': 'nsew'})])
-    estilo.configure('Surface.TFrame', background=CENTRAL['painel'])
-    primário = superfície(raiz, CENTRAL['primário'], CENTRAL['primário'], 8)
-    hover = superfície(raiz, CENTRAL['hover'], CENTRAL['hover'], 8)
-    foco = superfície(raiz, CENTRAL['primário'], CENTRAL['azul'], 8)
-    bloqueado = superfície(raiz, CENTRAL['campo'], CENTRAL['borda'], 8)
-    raiz.imagens_tema = (painel, primário, hover, foco, bloqueado)
-    estilo.element_create('Promed.button', 'image', primário, ('disabled', bloqueado),
-                          ('focus', foco), ('active', hover), border=9, sticky='nsew')
-    estilo.layout('Primary.TButton', [('Promed.button', {'sticky': 'nsew', 'children': [
-        ('Button.padding', {'sticky': 'nsew', 'children': [('Button.label', {'sticky': 'nsew'})]})
-    ]})])
-    estilo.layout('Central.Primary.TButton', estilo.layout('Primary.TButton'))
+    # Bordas nativas evitam o redesenho contínuo dos painéis por imagens do tema.
+    estilo.configure('Surface.TFrame', background=CENTRAL['painel'], borderwidth=1, relief='solid')
     estilo.configure('Inset.TFrame', background=CENTRAL['campo'], relief='solid', borderwidth=1)
     estilo.configure('TLabel', background=CENTRAL['fundo'])
     for nome, fundo, cor, tamanho, peso in (
@@ -1597,9 +1566,13 @@ def tema(raiz):
                      padding=(12, 8), relief='flat')
     estilo.map('TButton', background=[('disabled', CENTRAL['nav']), ('active', '#354B70')],
                foreground=[('disabled', CENTRAL['suave'])])
-    estilo.configure('Primary.TButton', foreground=CENTRAL['branco'], font=(destaque, 10, 'bold'),
-                     padding=(15, 9))
-    estilo.map('Primary.TButton', foreground=[('disabled', CENTRAL['suave'])])
+    estilo.configure('Primary.TButton', background=CENTRAL['primário'], foreground=CENTRAL['branco'],
+                     font=(destaque, 10, 'bold'), bordercolor=CENTRAL['primário'], padding=(15, 10))
+    estilo.map('Primary.TButton',
+               background=[('disabled', CENTRAL['campo']), ('active', CENTRAL['hover'])],
+               bordercolor=[('disabled', CENTRAL['borda']), ('focus', CENTRAL['azul']),
+                            ('active', CENTRAL['hover'])],
+               foreground=[('disabled', CENTRAL['suave'])])
     estilo.configure('Quiet.TButton', background=CENTRAL['fundo'], foreground=CENTRAL['suave'])
     for campo in ('TEntry', 'TCombobox'):
         valores = dict(padding=7, fieldbackground=CENTRAL['campo'], background=CENTRAL['seleção'],
@@ -1639,14 +1612,11 @@ def tema(raiz):
         ('Central.TButton', 'seleção', 'texto', (9, 5)),
         ('Central.Small.TButton', 'painel', 'azul', (5, 4)),
         ('Central.Nav.TButton', 'nav', 'suave', (10, 8)),
-        ('Central.Primary.TButton', 'primário', 'branco', (15, 8)),
     ):
         estilo.configure(nome, background=CENTRAL[fundo], foreground=CENTRAL[cor],
                          bordercolor=CENTRAL['borda'], padding=preenchimento, focuscolor=CENTRAL['azul'])
-        estilo.map(nome, background=[('disabled', CENTRAL['nav']),
-                                     ('active', '#BCD0FF' if nome == 'Central.Primary.TButton' else '#354B70')],
+        estilo.map(nome, background=[('disabled', CENTRAL['nav']), ('active', '#354B70')],
                    foreground=[('disabled', CENTRAL['suave'])])
-    estilo.configure('Central.Primary.TButton', font=(destaque, 10, 'bold'))
     estilo.configure('Central.TEntry', fieldbackground=CENTRAL['nav'], foreground=CENTRAL['texto'],
                      insertcolor=CENTRAL['texto'], bordercolor=CENTRAL['borda'])
     estilo.configure('Central.TRadiobutton', background=CENTRAL['painel'], foreground=CENTRAL['suave'],
@@ -1819,12 +1789,12 @@ class Aplicativo:
         self.lista = ttk.Treeview(tabela, columns=colunas, show='headings', selectmode='browse',
                                   height=3, style='Central.Treeview')
         for chave, rótulo, largura, mínima in (
-            ('medico', 'Médico', 170, 75), ('data', 'Pagamento', 99, 91),
-            ('valor', 'Valor pago', 96, 77), ('situação', 'Situação', 122, 98),
+            ('medico', 'Médico', 170, 75), ('data', 'Pagamento', 94, 91),
+            ('valor', 'Valor pago', 81, 77), ('situação', 'Situação', 101, 98),
         ):
             self.lista.heading(chave, text=rótulo)
             self.lista.column(chave, width=largura, minwidth=mínima,
-                              stretch=False, anchor='e' if chave == 'valor' else 'w')
+                              stretch=chave == 'medico', anchor='e' if chave == 'valor' else 'w')
         barra_lista = ttk.Scrollbar(tabela, orient='vertical', command=self.lista.yview,
                                      style='Central.Vertical.TScrollbar')
         self.lista.configure(yscrollcommand=barra_lista.set)
@@ -1832,7 +1802,6 @@ class Aplicativo:
         self.lista.pack(side='left', fill='both', expand=True)
         self.lista.tag_configure('alternada', background=CENTRAL['linhas'])
         self.lista.bind('<<TreeviewSelect>>', self.atualizar_detalhe)
-        self.lista.bind('<Configure>', self.ajustar_colunas)
 
         painel_detalhe = ttk.Frame(corpo, style='Surface.TFrame', padding=1)
         painel_detalhe.grid(row=0, column=1, sticky='nsew')
@@ -1917,12 +1886,6 @@ class Aplicativo:
         self.recarregar()
         self.aplicar_perfil()
         self.raiz.after(100, self.acompanhar_backup)
-
-    def ajustar_colunas(self, evento):
-        data, valor, situação = (94, 81, 101) if evento.width < 490 else (110, 103, 132)
-        médico = max(75, evento.width - data - valor - situação - 4)
-        for coluna, largura in zip(('medico', 'data', 'valor', 'situação'), (médico, data, valor, situação)):
-            self.lista.column(coluna, width=largura)
 
     def período_ativo(self):
         return self.intervalo or limites_mês(self.mês)
