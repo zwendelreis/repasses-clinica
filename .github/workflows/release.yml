@@ -78,6 +78,10 @@ jobs:
             throw 'Os dados existentes ou o backup foram alterados'
           }
           if (Test-Path "$folder\RepassesClinica.exe") { throw 'A desinstalação deixou o executável' }
+      - name: Verificar histórico e backups com até 50 mil recibos
+        timeout-minutes: 5
+        shell: pwsh
+        run: python -u instalador/verificar_volume.py
       - uses: actions/upload-artifact@v4
         with:
           name: instalador-windows

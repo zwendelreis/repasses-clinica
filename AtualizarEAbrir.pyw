@@ -216,7 +216,10 @@ def testar_instalação():
                     raiz.update()
                 app.mostrar_histórico()
                 app.busca.set('Médico de teste 15')
-                raiz.update()
+                limite = monotonic() + 3
+                while app.timer_filtros is not None and monotonic() < limite:
+                    raiz.update()
+                    sleep(0.03)
                 if len(app.lista.get_children()) != 1:
                     raise RuntimeError('A busca no histórico completo não encontrou o recibo.')
                 app.novo()

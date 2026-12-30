@@ -66,6 +66,21 @@ Use Anexar PDF assinado para guardar o arquivo devolvido pelo médico.
 O recibo passa para Arquivados. Use Validar assinatura no ITI para verificar
 a assinatura do documento. Para ver um comprovante, use Salvar cópia.
 
+Histórico e resumo mensal
+
+O histórico exibe 100 recibos por página. A busca considera todos os recibos
+do período e da situação selecionados, inclusive os de outras páginas.
+Use Todo o histórico para buscar em todos os meses. Assinaturas pendentes
+mostra os recibos marcados como enviados cujo PDF assinado ainda falta.
+
+Em Resumo mensal, acompanhe o valor pago por mês nos últimos 12 meses,
+o total por forma de pagamento e os repasses por médico. Os valores são
+somados a partir dos recibos cadastrados, pela data de pagamento informada.
+
+As pastas criadas por Salvar arquivos para envio incluem o nome do médico,
+a data em que os arquivos foram gerados e o código do recibo. Exportar
+novamente cria outra pasta e preserva a anterior.
+
 Dados e backup
 
 O banco de dados fica em %LOCALAPPDATA%\RepassesClinica\repasses.sqlite3.

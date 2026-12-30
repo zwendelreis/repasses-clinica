@@ -790,10 +790,23 @@ DADOS_RECIBO = (
 FORMAS = ('Pix', 'Transferência bancária', 'Dinheiro', 'Cartão', 'Cheque', 'Outra')
 ETAPAS = ('Relatório', 'Dados do recibo', 'Pagamento', 'Revisão')
 SITUACOES = ('Pronto para envio', 'Aguardando assinatura', 'Recibo arquivado')
+TAMANHO_PÁGINA = 100
+SQL_SITUAÇÃO = """
+    CASE
+        WHEN EXISTS(SELECT 1 FROM documento d WHERE d.repasse=r.id AND d.tipo='assinado') THEN 2
+        WHEN r.enviado IS NOT NULL AND r.enviado <> '' THEN 1
+        ELSE 0
+    END
+"""
 
 
 def limites_mês(referência):
     return referência.replace(day=1), referência.replace(day=monthrange(referência.year, referência.month)[1])
+
+
+def deslocar_mês(referência, passos):
+    ano, mês = divmod(referência.year * 12 + referência.month - 1 + passos, 12)
+    return date(ano, mês + 1, 1) if 1 <= ano <= 9999 else None
 
 
 def intervalo_datas(texto_inicial, texto_final):
@@ -1149,6 +1162,7 @@ class Repositorio:
         self.ao_salvar = lambda: None
         self.db = sqlite3.connect(caminho)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function('dobrar_caixa', 1, str.casefold, deterministic=True)
         self.db.execute('PRAGMA foreign_keys = ON')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS repasse (
@@ -1186,6 +1200,8 @@ class Repositorio:
             if 'total_medico_relatorio' not in colunas:
                 self.db.execute("ALTER TABLE repasse ADD COLUMN total_medico_relatorio TEXT NOT NULL DEFAULT ''")
 
+            self.db.execute('CREATE INDEX IF NOT EXISTS repasse_por_pagamento ON repasse(data DESC, criado DESC, id DESC)')
+            self.db.execute('CREATE INDEX IF NOT EXISTS repasse_por_emissão ON repasse(criado DESC, id DESC)')
             for tabela in ('repasse', 'perfil', 'documento', 'rascunho'):
                 for operação in ('INSERT', 'UPDATE', 'DELETE'):
                     self.db.execute(
@@ -1303,6 +1319,78 @@ class Repositorio:
             FROM repasse r {filtro} ORDER BY {ordem}, r.id DESC
         ''', valores).fetchall()
 
+    def consultar_histórico(self, intervalo, situação, busca, página, *, localizar=None):
+        condição_período = 'r.data BETWEEN ? AND ?' if intervalo else '1'
+        datas = [data.isoformat() for data in intervalo] if intervalo else []
+        contagens = [0, 0, 0]
+        for índice, total in self.db.execute(
+                f'SELECT {SQL_SITUAÇÃO} AS situação, COUNT(*) FROM repasse r '
+                f'WHERE {condição_período} GROUP BY situação', datas):
+            contagens[índice] = total
+
+        condições = [condição_período]
+        parâmetros = list(datas)
+        if situação in SITUACOES:
+            índice = SITUACOES.index(situação)
+            condições.append(f'({SQL_SITUAÇÃO}) = ?')
+            parâmetros.append(índice)
+            total = contagens[índice]
+        else:
+            total = sum(contagens)
+        if busca:
+            condições.append("instr(dobrar_caixa(r.medico || ' ' || r.periodo || ' ' || r.id), ?) > 0")
+            parâmetros.append(busca.casefold())
+        onde = ' AND '.join(condições)
+        ordem = 'r.data DESC, r.criado DESC, r.id DESC' if intervalo else 'r.criado DESC, r.id DESC'
+        if busca:
+            total = self.db.execute(f'SELECT COUNT(*) FROM repasse r WHERE {onde}', parâmetros).fetchone()[0]
+        if localizar and total > TAMANHO_PÁGINA:
+            posição = self.db.execute(f'''
+                SELECT linha FROM (
+                    SELECT r.id, ROW_NUMBER() OVER (ORDER BY {ordem}) AS linha
+                    FROM repasse r WHERE {onde}
+                ) WHERE id=?
+            ''', (*parâmetros, localizar)).fetchone()
+            if posição is not None:
+                página = (posição[0] - 1) // TAMANHO_PÁGINA
+        última = max(0, (total - 1) // TAMANHO_PÁGINA)
+        página = min(max(página, 0), última)
+        registros = self.db.execute(f'''
+            SELECT r.id, r.medico, r.data, r.centavos, {SQL_SITUAÇÃO} AS situação
+            FROM repasse r WHERE {onde}
+            ORDER BY {ordem} LIMIT ? OFFSET ?
+        ''', (*parâmetros, TAMANHO_PÁGINA, página * TAMANHO_PÁGINA)).fetchall() if total else []
+        return registros, contagens, total, página, última
+
+    def resumo_mensal(self, mês):
+        meses = [deslocar_mês(mês, atraso) for atraso in range(-11, 1)]
+        meses = [referência for referência in meses if referência is not None]
+        início, fim = limites_mês(mês)
+        totais = dict(self.db.execute(
+            "SELECT substr(data, 1, 7), SUM(centavos) FROM repasse WHERE data BETWEEN ? AND ? "
+            "GROUP BY substr(data, 1, 7)", (meses[0].isoformat(), fim.isoformat())))
+        formas = self.db.execute(
+            'SELECT forma, COUNT(*) AS recibos, SUM(centavos) AS centavos FROM repasse '
+            'WHERE data BETWEEN ? AND ? GROUP BY forma ORDER BY centavos DESC, forma',
+            (início.isoformat(), fim.isoformat())).fetchall()
+        return [(referência, totais.get(referência.isoformat()[:7], 0)) for referência in meses], formas
+
+    def médicos_no_mês(self, mês, página, busca=''):
+        início, fim = limites_mês(mês)
+        consulta = '''
+            SELECT MIN(medico) AS médico, cpf, COUNT(*) AS recibos, SUM(centavos) AS centavos
+            FROM repasse WHERE data BETWEEN ? AND ? AND instr(dobrar_caixa(medico), ?) > 0
+            GROUP BY cpf
+        '''
+        valores = (início.isoformat(), fim.isoformat(), busca.casefold())
+        total = self.db.execute(f'SELECT COUNT(*) FROM ({consulta})', valores).fetchone()[0]
+        última = max(0, (total - 1) // 12)
+        página = min(max(página, 0), última)
+        médicos = self.db.execute(
+            f'{consulta} ORDER BY centavos DESC, médico, cpf LIMIT 12 OFFSET ?',
+            (*valores, página * 12)).fetchall()
+        return médicos, página, última, total
+
     def repasse(self, codigo):
         return self.db.execute('SELECT * FROM repasse WHERE id=?', (codigo,)).fetchone()
 
@@ -1320,16 +1408,33 @@ class Repositorio:
         self.ao_salvar()
 
     def exportar_envio(self, codigo, destino, método='Gov.br'):
-        pasta = Path(destino) / ('Envio-' + codigo + '-' + uuid4().hex[:6])
+        repasse = self.repasse(codigo)
+        nome = re.sub(r'[<>:"/\\|?*\x00-\x1f]', ' ', repasse['medico'])
+        nome = ' '.join(nome.split()).strip('. ')[:54].rstrip('. ') or 'Médico'
+        hoje = date.today().isoformat()
+        pasta = Path(destino) / f'{nome} - {hoje} - {codigo}'
         with TemporaryDirectory(prefix='.repasses-', dir=destino) as temporária:
             preparo = Path(temporária) / 'arquivos'
             preparo.mkdir(mode=0o700)
             for tipo in ('demonstrativo', 'recibo'):
                 arquivo = self.documento(codigo, tipo)
                 (preparo / arquivo['nome']).write_bytes(arquivo['conteudo'])
-            assunto, corpo = mensagem(self.repasse(codigo), método)
+            assunto, corpo = mensagem(repasse, método)
             (preparo / 'mensagem.txt').write_text(f'Assunto: {assunto}\n\n{corpo}\n', encoding='utf-8')
-            preparo.rename(pasta)
+            original = pasta
+            índice = 2
+            while pasta.exists():
+                pasta = original.with_name(f'{original.name} - {índice}')
+                índice += 1
+            # O primeiro envio publicado mantém o nome mais curto. Em uma corrida,
+            # a pasta preenchida de outro envio não é substituída.
+            try:
+                preparo.rename(pasta)
+            except OSError:
+                if not pasta.exists():
+                    raise
+                pasta = original.with_name(f'{original.name} - {uuid4().hex[:8]}')
+                preparo.rename(pasta)
         return pasta
 
     def backup(self, destino):
@@ -1667,6 +1772,9 @@ class Aplicativo:
         self.mês = date.today().replace(day=1)
         self.intervalo = None
         self.histórico_completo = False
+        self.página_histórico = 0
+        self.última_página = 0
+        self.timer_filtros = None
 
         barra = ttk.Frame(raiz, style='Central.Nav.TFrame', padding=(17, 20), width=206)
         barra.pack(side='left', fill='y')
@@ -1679,6 +1787,8 @@ class Aplicativo:
         tk.Frame(barra, background=CENTRAL['borda'], height=1).pack(fill='x', pady=(0, 14))
         ttk.Label(barra, text='Repasses', style='Central.NavFocus.TLabel',
                   padding=(10, 9)).pack(fill='x', pady=(0, 4))
+        ttk.Button(barra, text='Resumo mensal', style='Central.Nav.TButton',
+                   command=self.abrir_resumo_mensal).pack(fill='x', pady=2)
         ttk.Button(barra, text='Identidade da clínica', style='Central.Nav.TButton',
                    command=self.editar_perfil).pack(fill='x', pady=2)
         ttk.Button(barra, text='Dados e backup', style='Central.Nav.TButton',
@@ -1736,7 +1846,7 @@ class Aplicativo:
         painéis.pack(fill='x', pady=(0, 10))
         self.indicadores = {}
         for índice, (situação, rótulo, cor) in enumerate(zip(
-                SITUACOES, ('Prontos para envio', 'Aguardando assinatura', 'Arquivados'),
+                SITUACOES, ('Prontos para envio', 'PDFs assinados pendentes', 'Arquivados'),
                 ('azul', 'âmbar', 'verde'))):
             painéis.columnconfigure(índice, weight=1, uniform='indicador')
             cartão = ttk.Frame(painéis, style='Surface.TFrame', padding=(13, 8))
@@ -1744,9 +1854,12 @@ class Aplicativo:
             tk.Frame(cartão, width=3, background=CENTRAL[cor]).pack(side='left', fill='y', padx=(0, 11), pady=4)
             valor = ttk.Label(cartão, style='Central.Metric.TLabel')
             valor.pack(anchor='w')
-            ttk.Label(cartão, text=rótulo, style='Central.Quiet.TLabel').pack(anchor='w', pady=(0, 2))
+            if situação == SITUACOES[1]:
+                ttk.Button(cartão, text='Assinaturas pendentes ›', width=0, style='Central.Small.TButton',
+                           padding=(0, 2), command=lambda: self.filtro.set(SITUACOES[1])).pack(anchor='w')
+            else:
+                ttk.Label(cartão, text=rótulo, style='Central.Quiet.TLabel').pack(anchor='w', pady=(0, 2))
             self.indicadores[situação] = valor
-
         self.rodapé = ttk.Frame(base, style='Central.TFrame')
         self.rodapé.pack(fill='x', side='bottom', pady=(7, 0))
         self.aviso = ttk.Label(self.rodapé, text='Histórico armazenado neste computador.',
@@ -1781,8 +1894,18 @@ class Aplicativo:
             ttk.Radiobutton(filtros, text=legenda, value=situação, variable=self.filtro,
                             style='Central.TRadiobutton').pack(side='left', padx=(0, 3))
 
-        self.vazio = ttk.Label(lista, style='Central.Quiet.TLabel')
-        self.vazio.pack(fill='x', side='bottom', pady=(6, 0))
+        navegação = ttk.Frame(lista, style='Central.Card.TFrame')
+        navegação.pack(fill='x', side='bottom', pady=(6, 0))
+        self.vazio = ttk.Label(navegação, style='Central.Quiet.TLabel')
+        self.vazio.pack(side='left')
+        self.página_seguinte = ttk.Button(navegação, text='›', width=2, style='Central.Small.TButton',
+                                          command=lambda: self.navegar_histórico(1))
+        self.página_seguinte.pack(side='right')
+        self.número_página = ttk.Label(navegação, style='Central.Quiet.TLabel', padding=(6, 0))
+        self.número_página.pack(side='right')
+        self.página_anterior = ttk.Button(navegação, text='‹', width=2, style='Central.Small.TButton',
+                                          command=lambda: self.navegar_histórico(-1))
+        self.página_anterior.pack(side='right')
         tabela = ttk.Frame(lista, style='Central.Card.TFrame')
         tabela.pack(fill='both', expand=True)
         colunas = ('medico', 'data', 'valor', 'situação')
@@ -1801,6 +1924,7 @@ class Aplicativo:
         barra_lista.pack(side='right', fill='y')
         self.lista.pack(side='left', fill='both', expand=True)
         self.lista.tag_configure('alternada', background=CENTRAL['linhas'])
+        self.lista.tag_configure('pendente', foreground=CENTRAL['âmbar'])
         self.lista.bind('<<TreeviewSelect>>', self.atualizar_detalhe)
 
         painel_detalhe = ttk.Frame(corpo, style='Surface.TFrame', padding=1)
@@ -1832,6 +1956,7 @@ class Aplicativo:
         self.valor_detalhe.pack(anchor='w')
         self.pagamento_detalhe = ttk.Label(pagamento, style='Central.Quiet.TLabel')
         self.pagamento_detalhe.pack(anchor='w')
+        self.pendência_detalhe = ttk.Label(pagamento, style='Central.Amber.TLabel', padding=(6, 4))
         documentos = ttk.Frame(self.detalhe, style='Central.Card.TFrame')
         documentos.grid(row=3, column=0, columnspan=3, sticky='ew', pady=(8, 4))
         ttk.Separator(documentos).pack(fill='x', pady=(0, 6))
@@ -1881,11 +2006,15 @@ class Aplicativo:
         aceitar_rolagem(visor)
 
         self.busca.trace_add('write', self.filtrar)
-        self.filtro.trace_add('write', self.filtrar)
+        self.filtro.trace_add('write', lambda *_: self.filtrar(agora=True))
         self.atualizar_atalho_rascunho()
         self.recarregar()
         self.aplicar_perfil()
         self.raiz.after(100, self.acompanhar_backup)
+
+    def abrir_resumo_mensal(self):
+        mês = date.today() if self.histórico_completo else self.período_ativo()[0]
+        ResumoMensal(self, mês.replace(day=1))
 
     def período_ativo(self):
         return self.intervalo or limites_mês(self.mês)
@@ -1898,19 +2027,19 @@ class Aplicativo:
         self.mês = date.today().replace(day=1)
         self.intervalo = None
         self.histórico_completo = False
+        self.página_histórico = 0
         self.recarregar()
 
     def navegar_mês(self, passos):
         referência = self.intervalo[0] if self.intervalo else self.mês
-        índice = referência.year * 12 + referência.month - 1 + passos
-        ano, mês = divmod(índice, 12)
-        if not 1 <= ano <= 9999:
+        escolhido = deslocar_mês(referência, passos)
+        if escolhido is None:
             return
-        escolhido = date(ano, mês + 1, 1)
         atual = date.today().replace(day=1)
         if escolhido <= atual or (self.intervalo and passos < 0):
             self.histórico_completo = False
             self.mês, self.intervalo = min(escolhido, atual), None
+            self.página_histórico = 0
             self.recarregar()
 
     def atualizar_período(self):
@@ -1970,6 +2099,7 @@ class Aplicativo:
                 return
             self.intervalo = intervalo
             self.histórico_completo = False
+            self.página_histórico = 0
             janela.destroy()
             self.recarregar()
 
@@ -1990,10 +2120,21 @@ class Aplicativo:
             self.mês, self.intervalo = pagamento.replace(day=1), None
         if situação and self.filtro.get() not in ('Todas as situações', situação):
             self.filtro.set(situação)
-        self.recarregar(código)
+        self.recarregar(código, localizar=True)
 
-    def filtrar(self, *_):
-        self.recarregar(self.selecionado())
+    def navegar_histórico(self, passos):
+        self.página_histórico += passos
+        self.recarregar()
+
+    def filtrar(self, *_, agora=False):
+        if self.timer_filtros is not None:
+            self.raiz.after_cancel(self.timer_filtros)
+            self.timer_filtros = None
+        self.página_histórico = 0
+        if agora:
+            self.recarregar()
+        else:
+            self.timer_filtros = self.raiz.after(150, self.recarregar)
 
     def atualizar_atalho_rascunho(self):
         self.botão_recibo.configure(text='Continuar rascunho' if self.repo.tem_rascunho() else '+  Novo recibo')
@@ -2087,48 +2228,62 @@ class Aplicativo:
         seleção = self.lista.selection()
         return seleção[0] if seleção else None
 
-    def recarregar(self, codigo=None):
+    def recarregar(self, codigo=None, localizar=False):
+        if self.timer_filtros is not None:
+            self.raiz.after_cancel(self.timer_filtros)
+            self.timer_filtros = None
         self.atualizar_período()
-        for item in self.lista.get_children():
-            self.lista.delete(item)
-        consulta = self.busca.get().strip().casefold()
-        filtro = self.filtro.get()
-        contagens = dict.fromkeys(SITUACOES, 0)
-        alternar = False
-        for repasse in self.repo.listar(None if self.histórico_completo else self.período_ativo()):
-            situação = linha_status(repasse)
-            contagens[situação] += 1
-            índice = f"{repasse['medico']} {repasse['periodo']} {repasse['id']}".casefold()
-            if consulta not in índice or (filtro != 'Todas as situações' and situação != filtro):
-                continue
-            situação_curta = ('Pronto', 'Em assinatura', 'Arquivado')[SITUACOES.index(situação)]
+        intervalo = None if self.histórico_completo else self.período_ativo()
+        registros, contagens, total, página, última = self.repo.consultar_histórico(
+            intervalo, self.filtro.get(), self.busca.get().strip(), self.página_histórico,
+            localizar=codigo if localizar else None)
+        self.página_histórico, self.última_página = página, última
+        self.lista.delete(*self.lista.get_children())
+        for índice, repasse in enumerate(registros):
+            situação = repasse['situação']
+            tags = ('alternada',) if índice % 2 else ()
+            if situação == 1:
+                tags += ('pendente',)
             self.lista.insert('', 'end', iid=repasse['id'], values=(
-                repasse['medico'], data_br(repasse['data']), brl(repasse['centavos']), situação_curta
-            ), tags=('alternada',) if alternar else ())
-            alternar = not alternar
-        for situação, total in contagens.items():
-            self.indicadores[situação].configure(text=str(total))
-        itens = self.lista.get_children()
-        if itens:
-            seleção = codigo if codigo and self.lista.exists(codigo) else itens[0]
+                repasse['medico'], data_br(repasse['data']), brl(repasse['centavos']),
+                ('Pronto', 'Pendente', 'Arquivado')[situação]
+            ), tags=tags)
+        for situação, quantidade in zip(SITUACOES, contagens):
+            self.indicadores[situação].configure(text=str(quantidade))
+        if registros:
+            seleção = codigo if codigo and self.lista.exists(codigo) else registros[0]['id']
             self.lista.selection_set(seleção)
             self.lista.see(seleção)
-        total = len(itens)
-        if total:
-            texto = f'{total} recibo(s) nesta visualização.'
+            início = página * TAMANHO_PÁGINA + 1
+            texto = f'{início}–{início + len(registros) - 1} de {total} recibo(s)'
         elif self.histórico_completo:
-            texto = 'Nenhum recibo encontrado neste banco com a busca atual.'
+            texto = 'Nenhum recibo nesta busca.'
         else:
-            texto = 'Nenhum recibo com estes filtros. Use Todo o histórico para consultar outros meses.'
+            texto = 'Nenhum recibo neste período.'
         self.vazio.configure(text=texto)
+        self.número_página.configure(text=f'{página + 1}/{última + 1}' if última else '')
+        self.página_anterior.configure(state='normal' if página else 'disabled')
+        self.página_seguinte.configure(state='normal' if página < última else 'disabled')
         self.atualizar_detalhe()
 
     def atualizar_detalhe(self, _evento=None):
         codigo = self.selecionado()
         registro = self.repo.repasse(codigo) if codigo else None
         arquivos = self.repo.arquivos(codigo) if registro else {}
+        self.pendência_detalhe.pack_forget()
         if registro:
             situação = linha_status({'enviado': registro['enviado'], 'assinado': 'assinado' in arquivos})
+            if situação == SITUACOES[1]:
+                try:
+                    envio = date.fromisoformat(registro['enviado'][:10])
+                except ValueError:
+                    texto_envio = 'Aguardando a devolução do PDF assinado'
+                else:
+                    dias = max(0, (date.today() - envio).days)
+                    duração = 'hoje' if dias == 0 else f'há {dias} dia' + ('s' if dias > 1 else '')
+                    texto_envio = f'Enviado em {envio:%d/%m/%Y} · {duração}'
+                self.pendência_detalhe.configure(text=texto_envio)
+                self.pendência_detalhe.pack(anchor='w', pady=(4, 0))
             self.info.configure(text=f"Recibo {codigo}")
             cor = dict(zip(SITUACOES, ('Blue', 'Amber', 'Green')))[situação]
             self.situação_detalhe.configure(text=situação, style=f'Central.{cor}.TLabel')
@@ -2513,6 +2668,183 @@ class Aplicativo:
     def abrir_validador():
         import webbrowser
         webbrowser.open(VALIDAR)
+
+
+class ResumoMensal:
+    def __init__(self, app, mês):
+        self.repo = app.repo
+        self.mês = mês
+        self.página_médicos = 0
+        self.timer = None
+        janela = self.janela = app.janela('Resumo mensal de repasses')
+        largura = min(960, janela.winfo_screenwidth() - 48)
+        altura = min(701, janela.winfo_screenheight() - 80)
+        janela.geometry(f'{largura}x{altura}')
+        janela.minsize(770, 590)
+        app.cabeçalho_formulário(janela, 'Resumo mensal', 'Repasses registrados por data do pagamento')
+        base = ttk.Frame(janela, padding=(15, 11))
+        base.pack(fill='both', expand=True)
+
+        período = ttk.Frame(base, style='Surface.TFrame', padding=(10, 5))
+        período.pack(fill='x', pady=(0, 8))
+        ttk.Button(período, text='‹', width=2, style='Central.TButton',
+                   command=lambda: self.deslocar(-1)).pack(side='left')
+        self.período = ttk.Label(período, style='Central.Section.TLabel', padding=(8, 0))
+        self.período.pack(side='left')
+        self.seguinte = ttk.Button(período, text='›', width=2, style='Central.TButton',
+                                    command=lambda: self.deslocar(1))
+        self.seguinte.pack(side='left')
+        ttk.Button(período, text='Mês atual', style='Central.TButton',
+                   command=lambda: self.ir_para(date.today())).pack(side='left', padx=7)
+        self.total = ttk.Label(período, style='Central.Value.TLabel')
+        self.total.pack(side='right', padx=6)
+
+        gráfico = ttk.Frame(base, style='Surface.TFrame', padding=(11, 7))
+        gráfico.pack(fill='x', pady=(0, 8))
+        ttk.Label(gráfico, text='Total mensal nos últimos 12 meses',
+                  style='Central.Document.TLabel').pack(anchor='w')
+        self.gráfico = tk.Canvas(gráfico, bg=CENTRAL['painel'], height=126,
+                                 borderwidth=0, highlightthickness=0)
+        self.gráfico.pack(fill='x')
+        self.série = []
+        self.gráfico.bind('<Configure>', lambda _: self.desenhar_gráfico())
+
+        detalhe = ttk.Frame(base)
+        detalhe.pack(fill='both', expand=True)
+        detalhe.columnconfigure(0, weight=4)
+        detalhe.columnconfigure(1, weight=5)
+        detalhe.rowconfigure(0, weight=1)
+        formas = ttk.Frame(detalhe, style='Surface.TFrame', padding=10)
+        formas.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+        ttk.Label(formas, text='Por forma de pagamento', style='Central.Document.TLabel').pack(anchor='w')
+        self.formas = self.tabela(formas, (
+            ('forma', 'Forma', 105, True), ('recibos', 'Recibos', 61, False),
+            ('valor', 'Valor pago', 108, True)))
+
+        médicos = ttk.Frame(detalhe, style='Surface.TFrame', padding=10)
+        médicos.grid(row=0, column=1, sticky='nsew')
+        ttk.Label(médicos, text='Por médico', style='Central.Document.TLabel').pack(anchor='w')
+        busca = ttk.Frame(médicos, style='Central.Card.TFrame')
+        busca.pack(fill='x', pady=(4, 0))
+        self.busca = tk.StringVar(janela)
+        ttk.Label(busca, text='Buscar médico', style='Central.Quiet.TLabel').pack(side='left', padx=(0, 5))
+        ttk.Entry(busca, textvariable=self.busca, style='Central.TEntry', width=12).pack(
+            side='left', fill='x', expand=True)
+        navegação = ttk.Frame(médicos, style='Central.Card.TFrame')
+        navegação.pack(side='bottom', fill='x', pady=(4, 0))
+        self.contagem = ttk.Label(navegação, style='Central.Quiet.TLabel')
+        self.contagem.pack(side='left')
+        self.próxima = ttk.Button(navegação, text='›', width=2, style='Central.Small.TButton',
+                                   command=lambda: self.paginar_médicos(1))
+        self.próxima.pack(side='right')
+        self.anterior = ttk.Button(navegação, text='‹', width=2, style='Central.Small.TButton',
+                                    command=lambda: self.paginar_médicos(-1))
+        self.anterior.pack(side='right')
+        self.médicos = self.tabela(médicos, (
+            ('médico', 'Médico', 138, True), ('recibos', 'Recibos', 61, False),
+            ('valor', 'Valor pago', 108, True)))
+        self.busca.trace_add('write', self.agendar_busca)
+        janela.bind('<Escape>', lambda _: janela.destroy())
+        janela.bind('<Destroy>', self.cancelar_busca)
+        self.recarregar()
+
+    def cancelar_busca(self, evento):
+        if evento.widget is self.janela and self.timer is not None:
+            self.janela.after_cancel(self.timer)
+            self.timer = None
+
+    def tabela(self, pai, colunas):
+        moldura = ttk.Frame(pai, style='Central.Card.TFrame')
+        moldura.pack(fill='both', expand=True, pady=(5, 0))
+        tabela = ttk.Treeview(moldura, columns=tuple(coluna[0] for coluna in colunas),
+                              show='headings', height=3, style='Central.Treeview', selectmode='none')
+        for chave, título, largura, estender in colunas:
+            tabela.heading(chave, text=título)
+            tabela.column(chave, width=largura, minwidth=40, stretch=estender,
+                          anchor='e' if chave in ('valor', 'recibos') else 'w')
+        barra = ttk.Scrollbar(moldura, orient='vertical', command=tabela.yview,
+                             style='Central.Vertical.TScrollbar')
+        barra.pack(side='right', fill='y')
+        tabela.configure(yscrollcommand=barra.set)
+        tabela.pack(side='left', fill='both', expand=True)
+        return tabela
+
+    def agendar_busca(self, *_):
+        if self.timer is not None:
+            self.janela.after_cancel(self.timer)
+        self.página_médicos = 0
+        self.timer = self.janela.after(150, self.listar_médicos)
+
+    def paginar_médicos(self, passos):
+        self.página_médicos += passos
+        self.listar_médicos()
+
+    def listar_médicos(self):
+        if self.timer is not None:
+            self.janela.after_cancel(self.timer)
+            self.timer = None
+        médicos, página, última, total = self.repo.médicos_no_mês(
+            self.mês, self.página_médicos, self.busca.get().strip())
+        self.página_médicos = página
+        self.médicos.delete(*self.médicos.get_children())
+        for linha in médicos:
+            self.médicos.insert('', 'end', values=(linha['médico'], linha['recibos'], brl(linha['centavos'])))
+        self.contagem.configure(text=f'{total} médico(s) · Página {página + 1}/{última + 1}' if total else
+                                'Nenhum médico neste mês com esta busca.')
+        self.anterior.configure(state='normal' if página else 'disabled')
+        self.próxima.configure(state='normal' if página < última else 'disabled')
+
+    def ir_para(self, mês):
+        self.mês = mês.replace(day=1)
+        self.página_médicos = 0
+        self.recarregar()
+
+    def deslocar(self, passos):
+        mês = deslocar_mês(self.mês, passos)
+        if mês and mês <= date.today():
+            self.ir_para(mês)
+
+    def recarregar(self):
+        self.período.configure(text=f'{MESES[self.mês.month - 1]} de {self.mês.year}')
+        self.seguinte.configure(state='normal' if self.mês < date.today().replace(day=1) else 'disabled')
+        self.série, formas = self.repo.resumo_mensal(self.mês)
+        self.total.configure(text=brl(sum(linha['centavos'] for linha in formas)))
+        self.formas.delete(*self.formas.get_children())
+        for linha in formas:
+            self.formas.insert('', 'end', values=(linha['forma'], linha['recibos'], brl(linha['centavos'])))
+        self.desenhar_gráfico()
+        self.listar_médicos()
+
+    def desenhar_gráfico(self):
+        gráfico = self.gráfico
+        gráfico.delete('all')
+        largura = gráfico.winfo_width()
+        if largura < 140 or not self.série:
+            return
+        começo, topo, base = 113, 16, 97
+        máximo = max((valor for _, valor in self.série), default=0)
+        passo = (largura - começo - 12) / len(self.série)
+        gráfico.create_line(começo, base, largura - 8, base, fill=CENTRAL['borda'])
+        gráfico.create_text(começo - 8, base, text='R$ 0,00', anchor='e',
+                            fill=CENTRAL['suave'], font=('TkDefaultFont', 9))
+        if máximo:
+            gráfico.create_line(começo, topo, largura - 8, topo, fill=CENTRAL['borda'], dash=(3, 4))
+            gráfico.create_text(começo - 8, topo, text=brl(máximo), anchor='e',
+                                fill=CENTRAL['suave'], font=('TkDefaultFont', 9))
+        for índice, (mês, valor) in enumerate(self.série):
+            x = começo + (índice + 0.5) * passo
+            altura = max(3, (base - topo) * valor / máximo) if valor and máximo else 1
+            tag = f'mês-{índice}'
+            gráfico.create_rectangle(x - passo * 0.29, base - altura, x + passo * 0.29, base,
+                                     outline='', fill=CENTRAL['azul' if mês == self.mês else 'seleção'],
+                                     tags=tag)
+            rótulo = f"{MESES[mês.month - 1][:3]}/{mês:%y}"
+            gráfico.create_text(x, base + 14, text=rótulo, fill=CENTRAL['suave'],
+                                tags=tag, font=('TkDefaultFont', 9))
+            gráfico.tag_bind(tag, '<Button-1>', lambda _, data=mês: self.ir_para(data))
+        if not máximo:
+            gráfico.create_text(começo + (largura - começo) / 2, 51, text='Nenhum repasse nesses meses.',
+                                fill=CENTRAL['suave'], font=('TkDefaultFont', 10))
 
 
 class AssistenteRecibo:
