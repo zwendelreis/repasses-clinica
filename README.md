@@ -76,7 +76,7 @@ assinado, quando anexados. Depois que um demonstrativo individual é
 selecionado, o rascunho também é salvo e pode ser retomado em Continuar rascunho.
 Use Guardar e fechar para sair sem emitir. Descartar apaga o rascunho ativo.
 
-O programa conserva a cópia mais recente de cada dia em que houver backup.
+O programa conserva a primeira cópia e as duas mais recentes de cada dia.
 Em Dados e backup, use Escolher pasta extra para copiar automaticamente a
 versão mais recente para um segundo disco ou uma pasta da clínica. Se a pasta
 extra estiver indisponível, o programa mantém a cópia local e tenta novamente
@@ -89,9 +89,12 @@ O banco, os backups e os PDFs exportados contêm dados pessoais. Guarde-os
 em local de acesso restrito. As cópias são mantidas no computador ou na
 pasta que a clínica configurar, sem envio ao GitHub.
 
-Para restaurar, feche o aplicativo, preserve uma cópia do banco atual e
-copie um backup para a pasta de dados com o nome repasses.sqlite3. Abra
-o aplicativo novamente.
+Se um recibo não aparecer no mês atual, use Todo o histórico. Em Dados e
+backup você pode conferir o caminho do banco em uso e selecionar Recuperar
+de um backup. A recuperação adiciona recibos que faltam e seus anexos,
+preserva os registros existentes e recupera o rascunho se não houver um em
+andamento. O programa prepara uma cópia local antes de reiniciar pelo botão
+de atualização.
 
 Atualizações
 

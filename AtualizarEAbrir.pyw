@@ -170,12 +170,12 @@ def testar_instalação():
     módulo = runpy.run_path(str(PASTA / APP))
     raiz = tk.Tk()
     raiz.withdraw()
+    reinícios = []
     try:
         with TemporaryDirectory() as pasta:
             repo = módulo['Repositorio'](Path(pasta) / 'repasses.sqlite3')
             try:
                 consultas = iter((OSError('Conexão indisponível no teste'), 'v99.0.0'))
-                reinícios = []
 
                 def consultar(_tag):
                     resultado = next(consultas)
@@ -199,12 +199,17 @@ def testar_instalação():
                 app.botão_atualização.invoke()
                 esperar_status('v99.0.0 baixada')
                 app.botão_atualização.invoke()
-                if not app.fechando or not reinícios:
-                    raise RuntimeError('O botão não solicitou a reinicialização para atualizar.')
+                limite = monotonic() + 8
+                while not reinícios and monotonic() < limite:
+                    raiz.update()
+                    sleep(0.03)
+                if not reinícios:
+                    raise RuntimeError('O backup local não liberou a reinicialização para atualizar.')
             finally:
                 repo.db.close()
     finally:
-        raiz.destroy()
+        if not reinícios:
+            raiz.destroy()
 
 
 if __name__ == '__main__':

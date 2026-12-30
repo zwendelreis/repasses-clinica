@@ -1342,6 +1342,67 @@ class Repositorio:
             raise
 
 
+    def abrir_cópia(self, caminho):
+        caminho = Path(caminho).resolve()
+        if caminho == self.caminho.resolve():
+            raise ValueError('Escolha um arquivo de backup ou uma base de dados de outra pasta.')
+        fonte = sqlite3.connect(caminho.as_uri() + '?mode=ro', uri=True)
+        try:
+            fonte.row_factory = sqlite3.Row
+            fonte.execute('PRAGMA trusted_schema=OFF')
+            fonte.execute('BEGIN')
+            if fonte.execute('PRAGMA quick_check').fetchall()[0][0] != 'ok':
+                raise ValueError('A cópia não passou na verificação do banco de dados.')
+            tabelas = {linha[0] for linha in fonte.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            if not {'repasse', 'documento', 'perfil'}.issubset(tabelas):
+                raise ValueError('O arquivo selecionado não é um backup de Repasses da Clínica.')
+            return fonte, tabelas
+        except Exception:
+            fonte.close()
+            raise
+
+    def resumir_cópia(self, caminho):
+        fonte, tabelas = self.abrir_cópia(caminho)
+        with closing(fonte):
+            recibos = fonte.execute('SELECT COUNT(*) FROM repasse').fetchone()[0]
+            rascunho = 'rascunho' in tabelas and fonte.execute('SELECT 1 FROM rascunho WHERE id=1').fetchone()
+            return recibos, bool(rascunho)
+
+    def recuperar_cópia(self, caminho):
+        fonte, tabelas = self.abrir_cópia(caminho)
+        with closing(fonte), self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            campos = [linha['name'] for linha in self.db.execute('PRAGMA table_info(repasse)')]
+            recuperados = repetidos = 0
+            for registro in fonte.execute('SELECT * FROM repasse'):
+                codigo = registro['id']
+                if self.repasse(codigo) is not None:
+                    repetidos += 1
+                    continue
+                if date.fromisoformat(registro['data']).isoformat() != registro['data']:
+                    raise ValueError('Há um recibo com uma data inválida nesse arquivo.')
+                disponíveis = [campo for campo in campos if campo in registro.keys()]
+                nomes = ', '.join(disponíveis)
+                parâmetros = ', '.join('?' for _ in disponíveis)
+                self.db.execute(f'INSERT INTO repasse ({nomes}) VALUES ({parâmetros})',
+                                tuple(registro[campo] for campo in disponíveis))
+                for documento in fonte.execute(
+                        'SELECT repasse, tipo, nome, conteudo FROM documento WHERE repasse=?', (codigo,)):
+                    self._guardar(*documento)
+                recuperados += 1
+            self.db.executemany(
+                'INSERT INTO perfil(chave, valor) VALUES (?, ?) ON CONFLICT(chave) DO NOTHING',
+                fonte.execute('SELECT chave, valor FROM perfil'))
+            rascunho = False
+            if 'rascunho' in tabelas and not self.tem_rascunho():
+                linha = fonte.execute('SELECT id, dados, demonstrativo, comprovante FROM rascunho WHERE id=1').fetchone()
+                if linha:
+                    self.db.execute('INSERT INTO rascunho VALUES (?, ?, ?, ?)', tuple(linha))
+                    rascunho = True
+        self.ao_salvar()
+        return recuperados, repetidos, rascunho
+
+
 class CopiasAutomaticas:
     """Cópias locais verificadas e replicação para um destino escolhido."""
 
@@ -1375,10 +1436,12 @@ class CopiasAutomaticas:
         )
 
     @staticmethod
-    def manter_última_do_dia(cópias, atual):
+    def manter_revisões_do_dia(cópias, atual):
         prefixo_dia = atual.name.split('-', 4)[:4]
         do_dia = [p for p in cópias if p.name.split('-', 4)[:4] == prefixo_dia]
-        for anterior in do_dia[1:]:
+        # Preserve a primeira cópia do dia e as duas mais recentes.
+        # Uma revisão mais nova pode refletir alterações que precisem ser revertidas.
+        for anterior in do_dia[2:-1]:
             try:
                 anterior.unlink(missing_ok=True)
             except OSError:
@@ -1409,7 +1472,7 @@ class CopiasAutomaticas:
                 instante = data.strftime('%Y%m%d-%H%M%S%f') + uuid4().hex[:6]
                 cópia = self.pasta / f'repasses-auto-{origem}-{instante}-{revisão_copiada}.sqlite3'
                 parcial.replace(cópia)
-        self.manter_última_do_dia(self.cópias(self.pasta, origem), cópia)
+        self.manter_revisões_do_dia(self.cópias(self.pasta, origem), cópia)
         return origem, cópia
 
     def replicar(self, destino, origem, local):
@@ -1428,7 +1491,7 @@ class CopiasAutomaticas:
                 if os.name != 'nt':
                     parcial.chmod(0o600)
                 parcial.replace(alvo)
-        self.manter_última_do_dia(self.cópias(destino, origem), alvo)
+        self.manter_revisões_do_dia(self.cópias(destino, origem), alvo)
         return alvo
 
     def executar(self, forçar=False):
@@ -1556,7 +1619,7 @@ class Aplicativo:
         self.copias = CopiasAutomaticas(repositorio.caminho)
         self.resultado_cópia = Queue()
         self.copia_ativa = self.copia_pendente = self.copia_forçada = False
-        self.fechando = self.falha_local = False
+        self.fechando = self.falha_local = self.reinício_pendente = False
         self.assistente = None
         self.próxima_cópia = time.monotonic()
         self.status_backup = tk.StringVar(raiz, value='Preparando o backup automático…')
@@ -1575,6 +1638,7 @@ class Aplicativo:
         raiz.configure(background=CENTRAL['fundo'])
         self.mês = date.today().replace(day=1)
         self.intervalo = None
+        self.histórico_completo = False
 
         barra = ttk.Frame(raiz, style='Central.Nav.TFrame', padding=(15, 19), width=183)
         barra.pack(side='left', fill='y')
@@ -1668,7 +1732,12 @@ class Aplicativo:
         corpo.rowconfigure(0, weight=1)
         lista = ttk.Frame(corpo, style='Central.Card.TFrame', padding=11)
         lista.grid(row=0, column=0, sticky='nsew', padx=(0, 7))
-        ttk.Label(lista, text='Recibos do período', style='Central.Section.TLabel').pack(anchor='w')
+        cabeçalho_lista = ttk.Frame(lista, style='Central.Card.TFrame')
+        cabeçalho_lista.pack(fill='x')
+        self.título_lista = ttk.Label(cabeçalho_lista, text='Recibos do período', style='Central.Section.TLabel')
+        self.título_lista.pack(side='left')
+        ttk.Button(cabeçalho_lista, text='Todo o histórico', style='Central.Small.TButton',
+                   command=self.mostrar_histórico).pack(side='right')
         self.busca = tk.StringVar(raiz)
         self.filtro = tk.StringVar(raiz, value='Todas as situações')
         busca = ttk.Frame(lista, style='Central.Card.TFrame')
@@ -1753,9 +1822,14 @@ class Aplicativo:
     def período_ativo(self):
         return self.intervalo or limites_mês(self.mês)
 
+    def mostrar_histórico(self):
+        self.histórico_completo = True
+        self.filtro.set('Todas as situações')
+
     def ir_ao_mês_atual(self):
         self.mês = date.today().replace(day=1)
         self.intervalo = None
+        self.histórico_completo = False
         self.recarregar()
 
     def navegar_mês(self, passos):
@@ -1767,10 +1841,19 @@ class Aplicativo:
         escolhido = date(ano, mês + 1, 1)
         atual = date.today().replace(day=1)
         if escolhido <= atual or (self.intervalo and passos < 0):
+            self.histórico_completo = False
             self.mês, self.intervalo = min(escolhido, atual), None
             self.recarregar()
 
     def atualizar_período(self):
+        self.título_lista.configure(text='Histórico de recibos' if self.histórico_completo else 'Recibos do período')
+        if self.histórico_completo:
+            self.rótulo_período.configure(text='Todo o histórico')
+            self.rótulo_datas.configure(text='Todos os meses · por data de emissão')
+            self.anterior_mês.configure(state='disabled')
+            self.próximo_mês.configure(state='disabled')
+            self.mês_em_andamento.pack_forget()
+            return
         início, fim = self.período_ativo()
         atual = date.today().replace(day=1)
         if self.intervalo:
@@ -1818,6 +1901,7 @@ class Aplicativo:
                 erro.configure(text=str(falha))
                 return
             self.intervalo = intervalo
+            self.histórico_completo = False
             janela.destroy()
             self.recarregar()
 
@@ -1834,7 +1918,7 @@ class Aplicativo:
             return
         pagamento = date.fromisoformat(registro['data'])
         início, fim = self.período_ativo()
-        if not início <= pagamento <= fim:
+        if not self.histórico_completo and not início <= pagamento <= fim:
             self.mês, self.intervalo = pagamento.replace(day=1), None
         if situação and self.filtro.get() not in ('Todas as situações', situação):
             self.filtro.set(situação)
@@ -1939,7 +2023,7 @@ class Aplicativo:
         consulta = self.busca.get().strip().casefold()
         filtro = self.filtro.get()
         contagens = dict.fromkeys(SITUACOES, 0)
-        for repasse in self.repo.listar(self.período_ativo()):
+        for repasse in self.repo.listar(None if self.histórico_completo else self.período_ativo()):
             situação = linha_status(repasse)
             contagens[situação] += 1
             índice = f"{repasse['medico']} {repasse['periodo']} {repasse['id']}".casefold()
@@ -1956,8 +2040,13 @@ class Aplicativo:
             self.lista.selection_set(seleção)
             self.lista.see(seleção)
         total = len(itens)
-        self.vazio.configure(text=f'{total} recibo(s) nesta visualização.' if total else
-                                  'Nenhum recibo neste período com os filtros selecionados.')
+        if total:
+            texto = f'{total} recibo(s) nesta visualização.'
+        elif self.histórico_completo:
+            texto = 'Nenhum recibo encontrado neste banco com a busca atual.'
+        else:
+            texto = 'Nenhum recibo com estes filtros. Use Todo o histórico para consultar outros meses.'
+        self.vazio.configure(text=texto)
         self.atualizar_detalhe()
 
     def atualizar_detalhe(self, _evento=None):
@@ -2130,12 +2219,21 @@ class Aplicativo:
             self.detalhe_backup.set(erro)
 
         if self.fechando and not self.copia_ativa and not self.copia_pendente:
-            if self.falha_local:
+            if self.reinício_pendente and self.falha_local:
+                self.reinício_pendente = self.fechando = False
+                self.aviso.configure(text='Atualização pausada. Confira o backup local em Dados e backup.')
+                messagebox.showwarning('Atualização pausada',
+                    'Não foi possível confirmar a cópia local. Confira o backup e tente atualizar novamente.',
+                    parent=self.raiz)
+            elif self.falha_local:
                 messagebox.showwarning('Backup automático pendente',
                     'O histórico continua no computador. Não foi possível criar a cópia automática ao fechar.',
                     parent=self.raiz)
-            self.raiz.destroy()
-            return
+            if self.fechando:
+                if self.reinício_pendente:
+                    self.reiniciar()
+                self.raiz.destroy()
+                return
 
         agora = time.monotonic()
         if not self.copia_ativa and agora >= self.próxima_cópia:
@@ -2191,7 +2289,8 @@ class Aplicativo:
     def aplicar_atualização(self):
         self.fechar()
         if self.fechando:
-            self.reiniciar()
+            self.reinício_pendente = True
+            self.agendar_backup(forçar=True)
 
     def fechar(self):
         if self.fechando:
@@ -2210,8 +2309,10 @@ class Aplicativo:
         ttk.Label(área, text='Backup automático', font=('TkDefaultFont', 14, 'bold')).pack(anchor='w')
         ttk.Label(área, text='A cópia inclui os dados preenchidos, o histórico e os PDFs arquivados.',
                   wraplength=485).pack(anchor='w', pady=(7, 12))
-        ttk.Label(área, text='Pasta local').pack(anchor='w')
+        ttk.Label(área, text='Backup local').pack(anchor='w')
         ttk.Label(área, text=str(self.copias.pasta), wraplength=485).pack(anchor='w', pady=(0, 9))
+        ttk.Label(área, text='Banco de dados em uso').pack(anchor='w')
+        ttk.Label(área, text=str(self.repo.caminho), wraplength=485).pack(anchor='w', pady=(0, 9))
         caminho = tk.StringVar(janela)
 
         def atualizar_destino():
@@ -2260,6 +2361,38 @@ class Aplicativo:
                    command=lambda: self.agendar_backup(forçar=True), style='Primary.TButton').pack(side='left')
         ttk.Button(ações, text='Salvar cópia manual…',
                    command=lambda: self.backup(janela)).pack(side='left', padx=(8, 0))
+        ttk.Button(área, text='Recuperar de um backup…',
+                   command=lambda: self.recuperar_backup(janela)).pack(anchor='w', pady=(8, 0))
+
+    def recuperar_backup(self, janela):
+        if self.assistente is not None and self.assistente.janela.winfo_exists():
+            messagebox.showinfo('Recuperar backup', 'Guarde e feche o recibo em edição antes de recuperar uma cópia.',
+                                parent=janela)
+            return
+        local = self.copias.pasta if self.copias.pasta.is_dir() else self.repo.caminho.parent
+        arquivo = filedialog.askopenfilename(parent=janela, initialdir=local, title='Selecionar backup',
+                                             filetypes=[('Banco de dados do Repasses', '*.sqlite3')])
+        if not arquivo:
+            return
+        try:
+            recibos, rascunho = self.repo.resumir_cópia(arquivo)
+            detalhe = f'A cópia tem {recibos} recibo(s)' + (' e um rascunho.' if rascunho else '.')
+            if not messagebox.askyesno('Recuperar backup', detalhe +
+                    '\nOs registros atuais serão preservados. Deseja adicionar os dados da cópia?',
+                    parent=janela):
+                return
+            restaurados, existentes, rascunho_restaurado = self.repo.recuperar_cópia(arquivo)
+        except (OSError, sqlite3.Error, ValueError, TypeError, IndexError) as erro:
+            messagebox.showerror('Falha ao recuperar backup', str(erro), parent=janela)
+            return
+        self.aplicar_perfil()
+        self.atualizar_atalho_rascunho()
+        self.busca.set('')
+        self.mostrar_histórico()
+        detalhe = ' O rascunho foi recuperado.' if rascunho_restaurado else ''
+        mensagem = f'{restaurados} recibo(s) recuperado(s). {existentes} já estavam no histórico.{detalhe}'
+        self.aviso.configure(text=mensagem)
+        messagebox.showinfo('Recuperação concluída', mensagem, parent=janela)
 
     def backup(self, janela=None):
         janela = janela or self.raiz

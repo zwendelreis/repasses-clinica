@@ -122,6 +122,9 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Atualizar o aplicativo instalado ao abrir
         shell: pwsh
         run: |
@@ -137,6 +140,8 @@ jobs:
           if ($setup.ExitCode -ne 0) { throw "Falha na instalação anterior: $($setup.ExitCode)" }
 
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Perfil de teste do Repasses'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python instalador/verificar_dados.py preparar "$folder\_internal\RepassesClinica.pyw"
           $cached = Join-Path $env:LOCALAPPDATA "RepassesClinica\versoes\$version.pyw"
           $exe = Join-Path $folder 'RepassesClinica.exe'
           $expectedBlob = git rev-parse HEAD:RepassesClinica.pyw
@@ -168,3 +173,4 @@ jobs:
           if (!$opened -or !(Test-Path $cached) -or (git hash-object --no-filters $cached) -ne $expectedBlob) {
             throw "A instalação v1.4.1 não abriu a versão $version pelo atualizador."
           }
+          python instalador/verificar_dados.py conferir $cached
