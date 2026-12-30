@@ -81,6 +81,19 @@ As pastas criadas por Salvar arquivos para envio incluem o nome do médico,
 a data em que os arquivos foram gerados e o código do recibo. Exportar
 novamente cria outra pasta e preserva a anterior.
 
+Relatório de repasses
+
+Use Relatório de repasses para consultar qualquer intervalo. Escolha as
+datas pelo calendário, use Este mês ou Últimos 7 dias, ou digite oito
+dígitos para o aplicativo acrescentar as barras. Combine os filtros de
+médico, pagamento e assinatura. As datas são inclusivas e se referem ao
+pagamento informado no recibo. Assinado indica que um PDF assinado foi
+anexado. A tabela é paginada.
+
+Escolha o gráfico de evolução, de pagamento ou de assinatura. Exportar
+relatório PDF gera o resumo com o gráfico selecionado e todos os
+lançamentos filtrados, inclusive os de outras páginas da tela.
+
 Dados e backup
 
 O banco de dados fica em %LOCALAPPDATA%\RepassesClinica\repasses.sqlite3.

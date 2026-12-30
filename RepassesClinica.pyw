@@ -1,8 +1,8 @@
 """Aplicativo local para preparar e arquivar repasses de honorários."""
 from base64 import b64decode, b64encode
-from calendar import monthrange
+from calendar import Calendar, monthrange
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -13,6 +13,7 @@ import sqlite3
 from shutil import copyfileobj
 import sys
 import time
+import textwrap
 from threading import Event, Thread
 from typing import NamedTuple
 from queue import Empty, Queue
@@ -811,13 +812,136 @@ def deslocar_mês(referência, passos):
     return date(ano, mês + 1, 1) if 1 <= ano <= 9999 else None
 
 
-def intervalo_datas(texto_inicial, texto_final):
-    def data_digitada(valor):
-        valor = valor.strip()
-        if not re.fullmatch(r'\d{2}/\d{2}/\d{4}', valor):
-            raise ValueError
-        return datetime.strptime(valor, '%d/%m/%Y').date()
+def data_digitada(valor):
+    valor = valor.strip()
+    if not re.fullmatch(r'[0-9]{2}/[0-9]{2}/[0-9]{4}', valor):
+        raise ValueError('Use DD/MM/AAAA.')
+    return datetime.strptime(valor, '%d/%m/%Y').date()
 
+
+def data_campo(valor):
+    return f'{valor.day:02d}/{valor.month:02d}/{valor.year:04d}'
+
+
+def máscara_data(valor):
+    dígitos = ''.join(caractere for caractere in valor if caractere in '0123456789')[:8]
+    return '/'.join(pedaço for pedaço in (dígitos[:2], dígitos[2:4], dígitos[4:8]) if pedaço)
+
+
+def calendário(campo, variável, limite=None):
+    pai = campo.winfo_toplevel()
+    anterior = pai.grab_current()
+    try:
+        escolhida = data_digitada(variável.get())
+    except ValueError:
+        escolhida = date.today()
+    janela = tk.Toplevel(pai)
+    janela.title('Escolher data')
+    janela.configure(background=CENTRAL['fundo'])
+    janela.resizable(False, False)
+    janela.transient(pai)
+    largura_tela = janela.winfo_screenwidth()
+    x = min(campo.winfo_rootx(), max(0, largura_tela - 370))
+    y = min(campo.winfo_rooty() + campo.winfo_height() + 5, max(0, janela.winfo_screenheight() - 390))
+    janela.geometry(f'+{x}+{y}')
+    base = ttk.Frame(janela, padding=12)
+    base.pack()
+    mês = tk.StringVar(janela, value=MESES[escolhida.month - 1])
+    ano = tk.StringVar(janela, value=str(escolhida.year))
+    controle = ttk.Frame(base)
+    controle.pack(fill='x')
+    grade = ttk.Frame(base)
+    grade.pack(fill='x', pady=(8, 0))
+
+    def fechar(_evento=None):
+        janela.destroy()
+        if anterior is not None and anterior.winfo_exists():
+            anterior.grab_set()
+
+    def selecionar(valor):
+        variável.set(data_campo(valor))
+        fechar()
+        campo.focus_set()
+
+    def referência():
+        return date(int(ano.get()), MESES.index(mês.get()) + 1, 1)
+
+    def desenhar(_evento=None):
+        try:
+            atual = referência()
+        except (ValueError, OverflowError):
+            return
+        for filho in grade.winfo_children():
+            filho.destroy()
+        for coluna, nome in enumerate(('Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom')):
+            ttk.Label(grade, text=nome, anchor='center').grid(row=0, column=coluna, sticky='ew')
+        for linha, semana in enumerate(Calendar().monthdayscalendar(atual.year, atual.month), 1):
+            for coluna, dia in enumerate(semana):
+                if dia == 0:
+                    continue
+                valor = atual.replace(day=dia)
+                ttk.Button(grade, text=str(dia), width=3,
+                           style='Primary.TButton' if valor == escolhida else 'Central.TButton',
+                           state='disabled' if limite and valor > limite else 'normal',
+                           command=lambda valor=valor: selecionar(valor)).grid(
+                               row=linha, column=coluna, padx=1, pady=1, sticky='ew')
+
+    def navegar(passos):
+        try:
+            atual = deslocar_mês(referência(), passos)
+        except (ValueError, OverflowError):
+            return
+        if atual:
+            ano.set(str(atual.year))
+            mês.set(MESES[atual.month - 1])
+            desenhar()
+
+    ttk.Button(controle, text='‹', width=2, command=lambda: navegar(-1)).pack(side='left')
+    lista = ttk.Combobox(controle, textvariable=mês, values=MESES, width=11, state='readonly')
+    lista.pack(side='left', padx=3)
+    lista.bind('<<ComboboxSelected>>', desenhar)
+    ano_campo = ttk.Spinbox(controle, textvariable=ano, from_=1, to=9999, width=5, command=desenhar)
+    ano_campo.pack(side='left', padx=3)
+    ano_campo.bind('<Return>', lambda evento: (desenhar(evento), 'break')[1])
+    ano_campo.bind('<FocusOut>', desenhar)
+    ttk.Button(controle, text='›', width=2, command=lambda: navegar(1)).pack(side='left')
+    ttk.Button(base, text='Hoje', command=lambda: selecionar(date.today())).pack(anchor='e', pady=(7, 0))
+    janela.protocol('WM_DELETE_WINDOW', fechar)
+    janela.bind('<Escape>', fechar)
+    desenhar()
+    janela.grab_set()
+
+
+def campo_data(pai, variável, *, limite=None, largura=11):
+    moldura = ttk.Frame(pai, style='Card.TFrame')
+    campo = ttk.Entry(moldura, textvariable=variável, width=largura)
+    campo.pack(side='left', fill='x', expand=True)
+    abrir = lambda: calendário(campo, variável, limite)
+    ttk.Button(moldura, text='Calendário', width=0, command=abrir,
+               style='Central.TButton').pack(side='left', padx=(4, 0))
+    campo.bind('<F4>', lambda _: abrir())
+
+    def formatar(_evento=None):
+        antes = campo.get()
+        depois = máscara_data(antes)
+        if antes != depois:
+            posição = campo.index('insert')
+            dígitos = sum(letra in '0123456789' for letra in antes[:posição])
+            variável.set(depois)
+            índice = 0
+            for índice, letra in enumerate(depois, 1):
+                if letra != '/':
+                    dígitos -= 1
+                    if dígitos <= 0:
+                        break
+            campo.icursor(índice if posição else 0)
+
+    campo.bind('<KeyRelease>', formatar)
+    campo.bind('<FocusOut>', formatar)
+    return moldura, campo, abrir
+
+
+def intervalo_datas(texto_inicial, texto_final):
     try:
         início, fim = map(data_digitada, (texto_inicial, texto_final))
     except ValueError as erro:
@@ -825,6 +949,62 @@ def intervalo_datas(texto_inicial, texto_final):
     if início > fim:
         raise ValueError('A data inicial deve ser igual ou anterior à data final.')
     return início, fim
+
+
+FILTRO_FORMA_TODAS = 'Todas as formas'
+FILTRO_SITUAÇÃO_TODAS = 'Todas as situações'
+RÓTULOS_ASSINATURA = ('Pronto para envio', 'Assinatura pendente', 'Assinado')
+
+
+class FiltrosRelatório(NamedTuple):
+    início: date
+    fim: date
+    médico: str = ''
+    forma: str = FILTRO_FORMA_TODAS
+    situação: str = FILTRO_SITUAÇÃO_TODAS
+
+
+def série_evolução(filtros, por_dia):
+    dias = (filtros.fim - filtros.início).days + 1
+    passo = 1 if dias <= 14 else 7 * ((dias + 83) // 84)
+    quantidade = (dias + passo - 1) // passo
+    agrupados = [0] * quantidade
+    for iso, valor in por_dia.items():
+        índice = (date.fromisoformat(iso) - filtros.início).days // passo
+        agrupados[índice] += valor
+    rótulos = [(filtros.início + timedelta(days=i * passo)).strftime('%d/%m') for i in range(quantidade)]
+    título = 'Valores por dia' if passo == 1 else f'Valores em blocos de {passo} dias'
+    return título, list(zip(rótulos, agrupados))
+
+
+def condição_relatorio(filtros):
+    condições = ['r.data BETWEEN ? AND ?']
+    valores = [filtros.início.isoformat(), filtros.fim.isoformat()]
+    if filtros.médico:
+        condições.append('instr(dobrar_caixa(r.medico), ?) > 0')
+        valores.append(filtros.médico.casefold())
+    if filtros.forma != FILTRO_FORMA_TODAS:
+        condições.append('r.forma = ?')
+        valores.append(filtros.forma)
+    if filtros.situação in RÓTULOS_ASSINATURA:
+        condições.append(f'({SQL_SITUAÇÃO}) = ?')
+        valores.append(RÓTULOS_ASSINATURA.index(filtros.situação))
+    return ' AND '.join(condições), valores
+
+
+def escolher_gráfico(filtros, resumo, modo):
+    dias, formas, situações = resumo
+    if modo == 'Por pagamento':
+        grupos = sorted(formas.items(), key=lambda item: (-item[1][1], item[0]))
+        dados = [(forma, valor) for forma, (_, valor) in grupos[:8]]
+        if len(grupos) > 8:
+            dados.append(('Demais formas', sum(valor for _, (_, valor) in grupos[8:])))
+        return 'Total por forma de pagamento', dados, True
+    if modo == 'Por assinatura':
+        return ('Recibos por situação da assinatura',
+                [(nome, situações.get(i, (0, 0))[0]) for i, nome in enumerate(RÓTULOS_ASSINATURA)], False)
+    título, dados = série_evolução(filtros, dias)
+    return título, dados, True
 
 
 def brl(centavos):
@@ -1106,17 +1286,117 @@ def gerar_recibo(dados, codigo, logo=None):
         f'<< /Length {len(fluxo)} >>\nstream\n{fluxo}endstream',
         *objetos_extra,
     ]
-    pdf = '%PDF-1.7\n'
+    return serializar_pdf(objetos)
+
+
+def serializar_pdf(objetos):
+    pdf = BytesIO()
+    pdf.write(b'%PDF-1.7\n')
     posições = []
     for número, objeto in enumerate(objetos, 1):
-        posições.append(len(pdf))
-        pdf += f'{número} 0 obj\n{objeto}\nendobj\n'
-    início = len(pdf)
+        posições.append(pdf.tell())
+        pdf.write(f'{número} 0 obj\n{objeto}\nendobj\n'.encode('ascii'))
+    início = pdf.tell()
     total = len(objetos) + 1
-    pdf += f'xref\n0 {total}\n0000000000 65535 f \n'
-    pdf += ''.join(f'{posição:010} 00000 n \n' for posição in posições)
-    pdf += f'trailer\n<< /Size {total} /Root 1 0 R >>\nstartxref\n{início}\n%%EOF\n'
-    return pdf.encode('ascii')
+    pdf.write(f'xref\n0 {total}\n0000000000 65535 f \n'.encode('ascii'))
+    pdf.write(''.join(f'{posição:010} 00000 n \n' for posição in posições).encode('ascii'))
+    pdf.write(f'trailer\n<< /Size {total} /Root 1 0 R >>\nstartxref\n{início}\n%%EOF\n'.encode('ascii'))
+    return pdf.getvalue()
+
+
+def gerar_pdf_relatorio(clínica, filtros, resumo, modo, registros):
+    páginas = []
+    azul, cinza = '0.08 0.24 0.60', '0.25 0.32 0.44'
+
+    def texto(valor, x, y, tamanho=10, forte=False, cor=cinza):
+        dados = str(valor).encode('cp1252', errors='replace').hex()
+        fonte = 'H' if forte else 'M'
+        linhas.append(f'BT {cor} rg /{fonte} {tamanho} Tf 1 0 0 1 {x:.2f} {y:.2f} Tm <{dados}> Tj ET')
+
+    descrição = f'{data_campo(filtros.início)} a {data_campo(filtros.fim)} · Data do pagamento'
+    dias, formas, situações = resumo
+    total = sum(dias.values())
+    quantidade = sum(qtd for qtd, _ in situações.values())
+    linhas = ['0.08 0.24 0.60 rg 0 585 842 10 re f']
+    texto(clínica, 34, 552, 12, True, azul)
+    texto('Relatório de repasses', 34, 521, 23, True, azul)
+    texto(descrição, 34, 498)
+    etiquetas = [f'Médico: {filtros.médico or "Todos"}',
+                 f'Pagamento: {filtros.forma} · Assinatura: {filtros.situação}']
+    for índice, etiqueta in enumerate(etiquetas):
+        texto(etiqueta, 34, 479 - 14 * índice)
+    texto(brl(total), 34, 426, 22, True, azul)
+    texto(f'{quantidade} repasse(s)', 34, 402)
+    texto(f'{situações.get(1, (0, 0))[0]} assinatura(s) pendente(s) · '
+          f'{situações.get(2, (0, 0))[0]} assinado(s)', 250, 405)
+    título, dados, monetário = escolher_gráfico(filtros, resumo, modo)
+    texto(título, 34, 363, 13, True, azul)
+    máximo = max((valor for _, valor in dados), default=0)
+    if máximo:
+        colunas = max(1, len(dados))
+        passo = 730 / colunas
+        linhas.append('0.74 0.80 0.88 RG 45 185 m 795 185 l S')
+        texto(brl(máximo) if monetário else máximo, 40, 322, 9)
+        for índice, (rótulo, valor) in enumerate(dados):
+            x = 50 + índice * passo
+            altura = 118 * valor / máximo
+            linhas.append(f'{azul} rg {x:.2f} 185 {passo * .53:.2f} {altura:.2f} re f')
+            for linha, pedaço in enumerate(textwrap.wrap(rótulo, max(6, int(passo / 5)))[:3]):
+                texto(pedaço, x, 170 - linha * 10, 8)
+    else:
+        texto('Nenhum valor para exibir neste gráfico.', 34, 319)
+    texto('Por forma de pagamento', 34, 114, 10, True, azul)
+    for índice, (forma, (qtd, valor)) in enumerate(sorted(formas.items(), key=lambda item: -item[1][1])[:6]):
+        coluna, linha = divmod(índice, 3)
+        texto(f'{forma[:38]} · {qtd} · {brl(valor)}', 34 + coluna * 398, 96 - linha * 13, 9)
+    texto('Os lançamentos individuais aparecem nas páginas seguintes.' if quantidade else
+          'Nenhum lançamento atende aos filtros.', 34, 32, 9)
+    páginas.append(linhas)
+
+    def iniciar_detalhe():
+        desenho = ['0.08 0.24 0.60 rg 0 585 842 10 re f', '0.92 0.95 0.99 rg 30 490 782 22 re f']
+        return desenho
+
+    y = 0
+    for item in registros:
+        nome = textwrap.wrap(item['medico'], 38) or ['']
+        pagamento = textwrap.wrap(item['forma'], 25) or ['']
+        altura = 12 * max(len(nome), len(pagamento)) + 7
+        if y - altura < 46:
+            linhas = iniciar_detalhe()
+            páginas.append(linhas)
+            texto('Lançamentos do relatório', 34, 548, 17, True, azul)
+            texto(descrição, 34, 526, 9)
+            for título, x in zip(('Pagamento', 'Médico', 'Forma de pagamento', 'Valor pago', 'Assinatura', 'Recibo'),
+                                 (34, 119, 330, 470, 575, 704)):
+                texto(título, x, 497, 9, True, azul)
+            y = 476
+        texto(data_br(item['data']), 34, y, 9)
+        for índice, linha in enumerate(nome):
+            texto(linha, 119, y - índice * 12, 9)
+        for índice, linha in enumerate(pagamento):
+            texto(linha, 330, y - índice * 12, 9)
+        texto(brl(item['centavos']), 470, y, 9)
+        texto(RÓTULOS_ASSINATURA[item['situação']], 575, y, 9)
+        texto(item['id'], 704, y, 9)
+        y -= altura
+        linhas.append(f'0.85 0.88 0.93 RG 30 {y+5} m 808 {y+5} l S')
+    total_páginas = len(páginas)
+    referências = ' '.join(f'{5 + 2 * índice} 0 R' for índice in range(total_páginas))
+    objetos = ['<< /Type /Catalog /Pages 2 0 R >>',
+               f'<< /Type /Pages /Kids [{referências}] /Count {total_páginas} >>',
+               '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+               '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>']
+    for número, linhas in enumerate(páginas, 1):
+        texto(f'Página {número} de {total_páginas}', 718, 30, 9)
+        fluxo = '\n'.join(linhas) + '\n'
+        referência = 6 + 2 * (número - 1)
+        objetos.extend([
+            '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] '
+            f'/Resources << /Font << /M 3 0 R /H 4 0 R >> >> /Contents {referência} 0 R >>',
+            f'<< /Length {len(fluxo)} >>\nstream\n{fluxo}endstream',
+        ])
+    return serializar_pdf(objetos)
 
 
 def mensagem(repasse, método='Gov.br'):
@@ -1708,6 +1988,31 @@ class Repositorio:
         ''', (*parâmetros, TAMANHO_PÁGINA, página * TAMANHO_PÁGINA)).fetchall() if total else []
         return registros, contagens, total, página, última
 
+    def formas_relatorio(self):
+        existentes = (linha[0] for linha in self.db.execute('SELECT DISTINCT forma FROM repasse ORDER BY forma'))
+        return sorted(set(FORMAS[:-1]) | set(existentes), key=str.casefold)
+
+    def dados_relatorio(self, filtros):
+        onde, valores = condição_relatorio(filtros)
+        dias = dict(self.db.execute(f'SELECT r.data,SUM(r.centavos) FROM repasse r WHERE {onde} GROUP BY r.data',
+                                    valores))
+        formas = {forma: (qtd, total) for forma, qtd, total in self.db.execute(
+            f'SELECT r.forma,COUNT(*),SUM(r.centavos) FROM repasse r WHERE {onde} GROUP BY r.forma', valores)}
+        situações = {situação: (qtd, total) for situação, qtd, total in self.db.execute(
+            f'SELECT {SQL_SITUAÇÃO} AS situação,COUNT(*),SUM(r.centavos) FROM repasse r '
+            f'WHERE {onde} GROUP BY situação', valores)}
+        return dias, formas, situações
+
+    def linhas_relatorio(self, filtros, página=None):
+        onde, valores = condição_relatorio(filtros)
+        limite = ''
+        if página is not None:
+            limite = 'LIMIT ? OFFSET ?'
+            valores += [TAMANHO_PÁGINA, página * TAMANHO_PÁGINA]
+        return self.db.execute(f'SELECT r.id,r.medico,r.data,r.forma,r.centavos,{SQL_SITUAÇÃO} AS situação '
+                               f'FROM repasse r WHERE {onde} ORDER BY r.data DESC,r.criado DESC,r.id DESC {limite}',
+                               valores)
+
     def resumo_mensal(self, mês):
         meses = [deslocar_mês(mês, atraso) for atraso in range(-11, 1)]
         meses = [referência for referência in meses if referência is not None]
@@ -2156,6 +2461,8 @@ class Aplicativo:
                   padding=(10, 9)).pack(fill='x', pady=(0, 4))
         ttk.Button(barra, text='Resumo mensal', style='Central.Nav.TButton',
                    command=self.abrir_resumo_mensal).pack(fill='x', pady=2)
+        ttk.Button(barra, text='Relatório de repasses', style='Central.Nav.TButton',
+                   command=self.abrir_relatorio).pack(fill='x', pady=2)
         ttk.Button(barra, text='Identidade da clínica', style='Central.Nav.TButton',
                    command=self.editar_perfil).pack(fill='x', pady=2)
         ttk.Button(barra, text='Dados e backup', style='Central.Nav.TButton',
@@ -2386,6 +2693,10 @@ class Aplicativo:
             self.status_sync.set('Conectando ao servidor…')
             self.raiz.after_idle(lambda: self.iniciar_sincronização(self.configuração_sync))
 
+    def abrir_relatorio(self):
+        intervalo = limites_mês(date.today()) if self.histórico_completo else self.período_ativo()
+        return RelatórioRepasses(self, intervalo)
+
     def abrir_resumo_mensal(self):
         mês = date.today() if self.histórico_completo else self.período_ativo()[0]
         ResumoMensal(self, mês.replace(day=1))
@@ -2455,10 +2766,10 @@ class Aplicativo:
         for coluna, (rótulo, valor) in enumerate(zip(('Data inicial', 'Data final'), self.período_ativo())):
             ttk.Label(campos, text=rótulo, style='Central.Card.TLabel').grid(
                 row=0, column=coluna, sticky='w', padx=(0, 8))
-            campo = ttk.Entry(campos, width=17, style='Central.TEntry')
-            campo.insert(0, valor.strftime('%d/%m/%Y'))
-            campo.grid(row=1, column=coluna, sticky='ew', padx=(0, 8), pady=(4, 7))
-            entradas.append(campo)
+            variável = tk.StringVar(janela, value=data_campo(valor))
+            moldura, campo, abrir = campo_data(campos, variável)
+            moldura.grid(row=1, column=coluna, sticky='ew', padx=(0, 8), pady=(4, 7))
+            entradas.append((campo, abrir))
         ttk.Label(área, text='Formato DD/MM/AAAA', style='Central.Quiet.TLabel').pack(anchor='w')
         erro = ttk.Label(área, style='Central.Error.TLabel', wraplength=350)
         erro.pack(anchor='w')
@@ -2467,7 +2778,7 @@ class Aplicativo:
 
         def aplicar(_evento=None):
             try:
-                intervalo = intervalo_datas(*(campo.get() for campo in entradas))
+                intervalo = intervalo_datas(*(campo.get() for campo, _ in entradas))
             except ValueError as falha:
                 erro.configure(text=str(falha))
                 return
@@ -2481,7 +2792,7 @@ class Aplicativo:
         ttk.Button(botões, text='Aplicar período', style='Central.Primary.TButton', command=aplicar).pack(side='right')
         janela.bind('<Return>', aplicar)
         janela.bind('<Escape>', lambda _: janela.destroy())
-        entradas[0].focus_set()
+        entradas[0][1]()
 
     def exibir_registro(self, código, situação=None):
         registro = self.repo.repasse(código)
@@ -3340,7 +3651,8 @@ class ResumoMensal:
             self.janela.after_cancel(self.timer)
             self.timer = None
 
-    def tabela(self, pai, colunas):
+    @staticmethod
+    def tabela(pai, colunas):
         moldura = ttk.Frame(pai, style='Central.Card.TFrame')
         moldura.pack(fill='both', expand=True, pady=(5, 0))
         tabela = ttk.Treeview(moldura, columns=tuple(coluna[0] for coluna in colunas),
@@ -3432,6 +3744,224 @@ class ResumoMensal:
         if not máximo:
             gráfico.create_text(começo + (largura - começo) / 2, 51, text='Nenhum repasse nesses meses.',
                                 fill=CENTRAL['suave'], font=('TkDefaultFont', 10))
+
+
+class RelatórioRepasses:
+    def __init__(self, app, intervalo):
+        self.repo = app.repo
+        self.clínica = app.perfil['clinica']
+        self.página = self.última = 0
+        self.resumo = ({}, {}, {})
+        janela = self.janela = app.janela('Relatório de repasses')
+        janela.geometry(f'{min(1060, janela.winfo_screenwidth() - 35)}x'
+                        f'{min(750, janela.winfo_screenheight() - 72)}')
+        janela.minsize(820, 630)
+        app.cabeçalho_formulário(janela, 'Relatório de repasses', 'Totais pela data do pagamento')
+        base = ttk.Frame(janela, padding=(14, 9))
+        base.pack(fill='both', expand=True)
+
+        filtros = ttk.Frame(base, style='Surface.TFrame', padding=(10, 7))
+        filtros.pack(fill='x', pady=(0, 7))
+        self.início, self.fim = (tk.StringVar(janela, value=data_campo(valor)) for valor in intervalo)
+        self.médico = tk.StringVar(janela)
+        self.forma = tk.StringVar(janela, value=FILTRO_FORMA_TODAS)
+        self.situação = tk.StringVar(janela, value=FILTRO_SITUAÇÃO_TODAS)
+        for coluna, (rótulo, variável) in enumerate(zip(('Data inicial', 'Data final'), (self.início, self.fim))):
+            ttk.Label(filtros, text=rótulo, style='Card.TLabel').grid(row=0, column=coluna, sticky='w', padx=3)
+            moldura, _, _ = campo_data(filtros, variável)
+            moldura.grid(row=1, column=coluna, sticky='w', padx=(3, 9), pady=(2, 6))
+        atalhos = ttk.Frame(filtros, style='Card.TFrame')
+        atalhos.grid(row=1, column=2, columnspan=2, sticky='w', padx=3)
+        ttk.Button(atalhos, text='Este mês', width=0,
+                   command=lambda: self.escolher_intervalo(limites_mês(date.today()))).pack(side='left')
+        ttk.Button(atalhos, text='Últimos 7 dias', width=0,
+                   command=lambda: self.escolher_intervalo((date.today() - timedelta(days=6), date.today()))
+                   ).pack(side='left', padx=5)
+
+        for coluna, (rótulo, variável, opções) in enumerate((
+            ('Médico', self.médico, None),
+            ('Forma de pagamento', self.forma, (FILTRO_FORMA_TODAS, *self.repo.formas_relatorio())),
+            ('Assinatura', self.situação, (FILTRO_SITUAÇÃO_TODAS, *RÓTULOS_ASSINATURA)),
+        )):
+            filtros.columnconfigure(coluna, weight=1)
+            ttk.Label(filtros, text=rótulo, style='Card.TLabel').grid(row=2, column=coluna, sticky='w', padx=3)
+            if opções:
+                controle = ttk.Combobox(filtros, textvariable=variável, values=opções, state='readonly', width=18)
+            else:
+                controle = ttk.Entry(filtros, textvariable=variável, width=16)
+                controle.bind('<Return>', lambda _: self.aplicar())
+            controle.grid(row=3, column=coluna, sticky='ew', padx=(3, 9), pady=2)
+        ttk.Button(filtros, text='Aplicar filtros', style='Primary.TButton', width=0,
+                   command=self.aplicar).grid(row=3, column=3, sticky='e')
+
+        gráfico = ttk.Frame(base, style='Surface.TFrame', padding=(10, 6))
+        gráfico.pack(fill='x', pady=(0, 7))
+        linha = ttk.Frame(gráfico, style='Card.TFrame')
+        linha.pack(fill='x')
+        self.total = ttk.Label(linha, style='Central.Value.TLabel')
+        self.total.pack(side='left')
+        self.contagem = ttk.Label(linha, style='Central.Quiet.TLabel')
+        self.contagem.pack(side='left', padx=9)
+        self.modo = tk.StringVar(janela, value='Evolução no período')
+        seletor = ttk.Combobox(linha, textvariable=self.modo, values=('Evolução no período', 'Por pagamento',
+                               'Por assinatura'), state='readonly', width=19)
+        seletor.pack(side='right')
+        seletor.bind('<<ComboboxSelected>>', lambda _: self.desenhar_gráfico())
+        self.gráfico = tk.Canvas(gráfico, bg=CENTRAL['painel'], height=123, highlightthickness=0)
+        self.gráfico.pack(fill='x')
+        self.gráfico.bind('<Configure>', lambda _: self.desenhar_gráfico())
+
+        dados = ttk.Frame(base, style='Surface.TFrame', padding=(9, 6))
+        dados.pack(fill='both', expand=True)
+        rodapé = ttk.Frame(dados, style='Card.TFrame')
+        rodapé.pack(side='bottom', fill='x', pady=(5, 0))
+        self.aviso = ttk.Label(rodapé, style='Central.Quiet.TLabel')
+        self.aviso.pack(side='left')
+        self.exportar = ttk.Button(rodapé, text='Exportar relatório PDF', width=0, style='Primary.TButton',
+                                   command=self.salvar_pdf)
+        self.exportar.pack(side='right')
+        self.próxima = ttk.Button(rodapé, text='›', width=2, command=lambda: self.paginar(1))
+        self.próxima.pack(side='right', padx=3)
+        self.páginas = ttk.Label(rodapé, style='Central.Quiet.TLabel')
+        self.páginas.pack(side='right', padx=3)
+        self.anterior = ttk.Button(rodapé, text='‹', width=2, command=lambda: self.paginar(-1))
+        self.anterior.pack(side='right')
+        self.tabela = ResumoMensal.tabela(dados, (
+            ('data', 'Pagamento', 93, False), ('médico', 'Médico', 170, True),
+            ('forma', 'Forma', 118, True), ('valor', 'Valor pago', 100, True),
+            ('situação', 'Assinatura', 125, True), ('id', 'Recibo', 126, False)))
+        self.tabela.tag_configure('pendente', foreground=CENTRAL['âmbar'])
+        self.andamento_pdf = None
+        janela.protocol('WM_DELETE_WINDOW', self.fechar)
+        janela.bind('<Escape>', lambda _: self.fechar())
+        self.aplicar()
+
+    def escolher_intervalo(self, intervalo):
+        self.início.set(data_campo(intervalo[0]))
+        self.fim.set(data_campo(intervalo[1]))
+        self.aplicar()
+
+    def aplicar(self):
+        try:
+            início, fim = intervalo_datas(self.início.get(), self.fim.get())
+        except ValueError as erro:
+            self.aviso.configure(text=str(erro))
+            return False
+        self.filtros = FiltrosRelatório(início, fim, self.médico.get().strip(),
+                                       self.forma.get(), self.situação.get())
+        with self.repo.db:
+            self.repo.db.execute('BEGIN')
+            self.resumo = self.repo.dados_relatorio(self.filtros)
+            dias, _, situações = self.resumo
+            self.quantidade = sum(qtd for qtd, _ in situações.values())
+            self.última = max(0, (self.quantidade - 1) // TAMANHO_PÁGINA)
+            self.página = 0
+            self.listar()
+        self.total.configure(text=brl(sum(dias.values())))
+        self.contagem.configure(text=f'{self.quantidade} repasse(s) · {situações.get(1, (0, 0))[0]} pendente(s)')
+        self.desenhar_gráfico()
+        return True
+
+    def paginar(self, avanço):
+        self.página = min(self.última, max(0, self.página + avanço))
+        self.listar()
+
+    def listar(self):
+        self.tabela.delete(*self.tabela.get_children())
+        for linha in self.repo.linhas_relatorio(self.filtros, self.página):
+            situação = linha['situação']
+            self.tabela.insert('', 'end', values=(data_br(linha['data']), linha['medico'], linha['forma'],
+                               brl(linha['centavos']), RÓTULOS_ASSINATURA[situação], linha['id']),
+                               tags=('pendente',) if situação == 1 else ())
+        self.aviso.configure(text=f'{data_campo(self.filtros.início)} a {data_campo(self.filtros.fim)}'
+                                 if self.quantidade else 'Nenhum repasse nos filtros escolhidos.')
+        self.páginas.configure(text=f'{self.página + 1}/{self.última + 1}' if self.última else '')
+        self.anterior.configure(state='normal' if self.página else 'disabled')
+        self.próxima.configure(state='normal' if self.página < self.última else 'disabled')
+
+    def desenhar_gráfico(self):
+        gráfico = self.gráfico
+        gráfico.delete('all')
+        largura = gráfico.winfo_width()
+        if largura < 160:
+            return
+        título, dados, monetário = escolher_gráfico(self.filtros, self.resumo, self.modo.get())
+        gráfico.create_text(2, 10, text=título, anchor='w', fill=CENTRAL['texto'], font=('TkDefaultFont', 9, 'bold'))
+        máximo = max((valor for _, valor in dados), default=0)
+        if máximo == 0:
+            gráfico.create_text(largura / 2, 63, text='Nenhum valor para exibir.',
+                                fill=CENTRAL['suave'])
+            return
+        origem, base = 97, 91
+        passo = (largura - origem - 7) / len(dados)
+        gráfico.create_line(origem, base, largura - 5, base, fill=CENTRAL['borda'])
+        gráfico.create_text(origem - 5, 34, text=brl(máximo) if monetário else str(máximo),
+                            anchor='e', fill=CENTRAL['suave'], font=('TkDefaultFont', 9))
+        consulta = gráfico.create_text(largura - 3, 10, text='', anchor='e',
+                                        fill=CENTRAL['suave'], font=('TkDefaultFont', 9))
+        for índice, (rótulo, valor) in enumerate(dados):
+            x = origem + (índice + .5) * passo
+            altura = 58 * valor / máximo
+            tag = f'dado{índice}'
+            gráfico.create_rectangle(x - passo * .29, base - altura, x + passo * .29, base,
+                                     outline='', tags=tag, fill=CENTRAL['âmbar' if self.modo.get() == 'Por assinatura'
+                                                                         and índice == 1 else 'azul'])
+            gráfico.create_text(x, 95, text=rótulo, width=max(35, int(passo - 4)), anchor='n', tags=tag,
+                                fill=CENTRAL['suave'], font=('TkDefaultFont', 9), justify='center')
+            valor_exato = brl(valor) if monetário else f'{valor} recibo(s)'
+            gráfico.tag_bind(tag, '<Enter>', lambda _, texto=f'{rótulo} · {valor_exato}':
+                             gráfico.itemconfigure(consulta, text=texto))
+            gráfico.tag_bind(tag, '<Leave>', lambda _: gráfico.itemconfigure(consulta, text=''))
+
+    def salvar_pdf(self):
+        if not self.aplicar():
+            return
+        filtros, modo = self.filtros, self.modo.get()
+        destino = filedialog.asksaveasfilename(parent=self.janela, defaultextension='.pdf',
+                filetypes=[('Relatório PDF', '*.pdf')],
+                initialfile=f'Repasses_{filtros.início.isoformat()}_{filtros.fim.isoformat()}.pdf')
+        if not destino:
+            return
+        self.exportar.configure(state='disabled')
+        self.aviso.configure(text='Gerando o PDF…')
+        fila = Queue()
+
+        def gerar():
+            caminho = Path(destino)
+            try:
+                repo = Repositorio(self.repo.caminho)
+                with closing(repo.db), repo.db:
+                    repo.db.execute('BEGIN')
+                    pdf = gerar_pdf_relatorio(self.clínica, filtros, repo.dados_relatorio(filtros),
+                                              modo, repo.linhas_relatorio(filtros))
+                with TemporaryDirectory(dir=caminho.parent) as pasta:
+                    temporário = Path(pasta) / caminho.name
+                    temporário.write_bytes(pdf)
+                    temporário.replace(caminho)
+            except (OSError, sqlite3.Error, ValueError) as erro:
+                fila.put((False, str(erro)))
+            else:
+                fila.put((True, f'PDF salvo em {caminho}'))
+
+        def concluir():
+            try:
+                sucesso, texto = fila.get_nowait()
+            except Empty:
+                self.andamento_pdf = self.janela.after(100, concluir)
+                return
+            self.andamento_pdf = None
+            self.exportar.configure(state='normal')
+            self.aviso.configure(text='Relatório PDF salvo.' if sucesso else 'Não foi possível salvar o PDF.')
+            if not sucesso:
+                messagebox.showerror('Exportar relatório', texto, parent=self.janela)
+
+        Thread(target=gerar, daemon=True).start()
+        self.andamento_pdf = self.janela.after(100, concluir)
+
+    def fechar(self):
+        if self.andamento_pdf is not None:
+            self.janela.after_cancel(self.andamento_pdf)
+        self.janela.destroy()
 
 
 class AssistenteRecibo:
@@ -3812,9 +4342,12 @@ class AssistenteRecibo:
             if chave == 'forma':
                 controle = ttk.Combobox(grade, textvariable=self.entradas[chave], state='readonly',
                                         values=FORMAS, width=18)
+            elif chave == 'data':
+                moldura, controle, _ = campo_data(grade, self.entradas[chave], limite=date.today())
             else:
                 controle = ttk.Entry(grade, textvariable=self.entradas[chave], width=12)
-            controle.grid(row=2*linha+1, column=coluna, sticky='ew', padx=5, pady=(3, 7))
+            widget = moldura if chave == 'data' else controle
+            widget.grid(row=2*linha+1, column=coluna, sticky='ew', padx=5, pady=(3, 7))
             self.controles[chave] = controle, 'TCombobox' if chave == 'forma' else 'TEntry'
             controle.bind('<FocusIn>', lambda _, campo=chave: self.foco(campo))
             controle.bind('<FocusOut>', lambda _: self.foco(None))
